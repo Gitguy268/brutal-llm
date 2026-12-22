@@ -522,8 +522,9 @@ mod tests {
         assert_eq!(o.push(b"one E"), ("one ".into(), false));
         assert_eq!(o.push(b"N"), (String::new(), false));
         assert_eq!(o.push(b"T\n"), ("ENT".into(), false));
-        assert_eq!(o.push(&[0xE2, 0x82]), ("\n".into(), false));
-        assert_eq!(o.push(&[0xAC]), ("€".into(), false));
+        // The newline may be the start of a stop string, so it waits for the next character.
+        assert_eq!(o.push(&[0xE2, 0x82]), (String::new(), false));
+        assert_eq!(o.push(&[0xAC]), ("\n€".into(), false));
         assert_eq!(o.push(b"x END y"), ("x ".into(), true));
     }
 

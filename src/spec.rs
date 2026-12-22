@@ -47,8 +47,9 @@ fn draft_tokens(
         d.rollback_kv(target_sync_pos);
     }
     while d.pos() < target_sync_pos {
-        let miss_tok = history[d.pos() - kv_offset];
-        d.forward_tokens(&[miss_tok], true, true, &mut d_stats)?;
+        let from = d.pos() - kv_offset;
+        let to = (from + d.max_batch()).min(target.pos());
+        d.forward_tokens(&history[from..to], false, true, &mut d_stats)?;
     }
     let mut dt = cur_tok;
     for _ in 0..cap {

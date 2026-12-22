@@ -378,7 +378,7 @@ fn cmd_tokenize(cli: &CliArgs) -> Result<(), String> {
 
 enum Backend {
     Cuda(Arc<CudaContext>, Arc<GpuKernels>),
-    Host(Box<dyn Engine>),
+    Host,
 }
 
 fn open_cuda() -> Result<Backend, String> {
@@ -407,20 +407,19 @@ fn load_host(cli: &CliArgs, path: &str) -> Result<Box<dyn Engine>, String> {
 }
 
 fn pick_backend(cli: &CliArgs) -> Result<Backend, String> {
-    let host = |cli| load_host(cli, &cli.model).map(Backend::Host);
     match cli.backend.as_str() {
         "cuda" => open_cuda(),
         "metal" if !cfg!(target_os = "macos") => Err("--backend metal needs a Mac".into()),
-        "metal" | "cpu" => host(cli),
-        "auto" if cfg!(target_os = "macos") => host(cli),
+        "metal" | "cpu" => Ok(Backend::Host),
+        "auto" if cfg!(target_os = "macos") => Ok(Backend::Host),
         "auto" => {
             // Architectures only the CUDA code knows keep its tiered CPU path under --cpu-only.
             if cli.cpu_only && HostModel::supports(&GgufFile::open(&cli.model)?) {
-                return host(cli);
+                return Ok(Backend::Host);
             }
             open_cuda().or_else(|e| {
                 eprintln!("[cuda] {e}; using the CPU");
-                host(cli)
+                Ok(Backend::Host)
             })
         }
         other => Err(format!("Unknown --backend: {other} (expected auto|cuda|metal|cpu)")),
@@ -479,14 +478,16 @@ fn run_main() -> Result<(), String> {
 
     let (cuda, kernels) = match pick_backend(&cli)? {
         Backend::Cuda(cuda, kernels) => (cuda, kernels),
-        Backend::Host(model) => {
+        Backend::Host => {
             if matches!(spec_mode, SpecMode::Mtp { .. } | SpecMode::DFlash2 { .. }) {
                 return Err(format!("--spec {} needs the CUDA backend", cli.spec));
             }
+            // The draft model goes first, so the target's memory budget accounts for it.
             let draft = match &cli.draft_model {
                 Some(path) => Some(load_host(&cli, path)?),
                 None => None,
             };
+            let model = load_host(&cli, &cli.model)?;
             // Greedy output is the same with or without drafts, so the tuned mode is the default.
             let mode = if cli.spec.is_empty() && (cli.temp <= 0.0 || cli.cmd == "serve") { SpecMode::Auto } else { spec_mode };
             return run_engine(&cli, model, draft, mode);

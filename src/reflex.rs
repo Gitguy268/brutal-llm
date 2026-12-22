@@ -2,7 +2,9 @@
 //!
 //! Ported to Rust from NeuralSplice (`layer-splice/native/splice-core/src/adaptive_k.zig`,
 //! Copyright 2026 Joshua Warren, Apache-2.0). Changes: no saved state file, and drafters that
-//! keep no state of their own (n-gram lookup) skip the catch-up accounting.
+//! keep no state of their own (n-gram lookup) skip the catch-up accounting, and plain steps are
+//! measured on purpose, because here nothing else would price them. The probe interval also grows
+//! after a probe that was accepted but did not pay.
 //!
 //! Each round picks K in 0..=max_k by expected emitted tokens per measured millisecond.
 //! A K-draft round emits (1 - a^(K+1)) / (1 - a) tokens when each draft is accepted with
@@ -82,6 +84,8 @@ pub struct AdaptiveK {
     probe_left: u8,
     probe_hits: usize,
     probe_k: usize,
+    /// Price of `probe_k` when the probe began.
+    probe_price: f32,
     /// Tokens emitted since the drafter last drafted. Past one, the next round includes a
     /// catch-up, so its wall time is not the steady cost of its depth.
     drafter_lag: usize,
@@ -124,6 +128,7 @@ impl AdaptiveK {
             probe_left: 0,
             probe_hits: 0,
             probe_k: 0,
+            probe_price: 0.0,
             drafter_lag: 0,
             pending_probe: false,
             priced_round: [0; MAX_K + 1],
@@ -196,8 +201,12 @@ impl AdaptiveK {
         }
         let mono_ms = self.cost_ms[0];
         // Nothing to compare yet: run the configured depth, as static speculation would.
-        if mono_ms <= 0.0 || self.cost_ms[base_k] <= 0.0 {
+        if self.cost_ms[base_k] <= 0.0 {
             return self.choose(base_k, if base_k == 0 { Route::Mono } else { Route::Model });
+        }
+        // A drafter that always has a proposal would otherwise never be compared with not drafting.
+        if mono_ms <= 0.0 {
+            return Choice { k: 0, route: Route::Mono };
         }
         // Price outward from the best priced depth while a neighbour is unpriced.
         let upper = self.best_depth(self.alpha_upper(), max_k);
@@ -235,10 +244,9 @@ impl AdaptiveK {
         };
         if speculate {
             if self.since_reprice >= REPRICE_EVERY {
-                if let Some(k) = self.stalest_depth(lim) {
-                    self.since_reprice = 0;
-                    return self.choose(k, Route::Model);
-                }
+                self.since_reprice = 0;
+                let k = self.stalest_depth(0, lim);
+                return if k == 0 { Choice { k, route: Route::Mono } } else { self.choose(k, Route::Model) };
             }
             let a = self.alpha();
             let depth = self.best_depth(a, max_k);
@@ -253,20 +261,19 @@ impl AdaptiveK {
             self.probe_left = 2;
             self.probe_hits = 0;
             self.probe_k = self.best_depth(self.pooled_alpha(), max_k).0;
-            if self.since_reprice >= REPRICE_EVERY {
-                if let Some(k) = self.stalest_depth(lim) {
-                    self.since_reprice = 0;
-                    self.probe_k = k;
-                }
+            if self.since_reprice >= REPRICE_EVERY && lim > 0 {
+                self.since_reprice = 0;
+                self.probe_k = self.stalest_depth(1, lim);
             }
+            self.probe_price = self.cost_ms[self.probe_k];
             self.pending_probe = true;
             return Choice { k: self.probe_k, route: Route::Model };
         }
         self.choose(0, Route::Mono)
     }
 
-    fn stalest_depth(&self, lim: usize) -> Option<usize> {
-        (1..=lim).min_by_key(|&k| self.priced_round[k])
+    fn stalest_depth(&self, from: usize, to: usize) -> usize {
+        (from..=to).min_by_key(|&k| self.priced_round[k]).unwrap_or(from)
     }
 
     pub fn observe(&mut self, o: &Outcome) {
@@ -281,8 +288,8 @@ impl AdaptiveK {
         match o.route {
             Route::Mono => {
                 ema(&mut self.cost_ms[0], o.round_ms);
+                self.priced_round[0] = self.rounds;
                 self.drafter_lag += o.emitted;
-                self.cur_k = 0;
             }
             Route::Copy => {
                 if (1..=MAX_K).contains(&o.offered) {
@@ -308,8 +315,16 @@ impl AdaptiveK {
                     self.probe_left -= 1;
                     self.probe_hits += m;
                     if self.probe_left == 0 {
-                        self.probe_interval =
-                            if self.probe_hits == 0 { PROBE_MAX.min(self.probe_interval * 2) } else { PROBE_MIN };
+                        // A draft model can be right and still too slow, and each probe makes it catch up.
+                        // Probe less often once its price has settled; a falling price is worth following.
+                        let settled = self.cost_ms[self.probe_k] > self.probe_price * (1.0 - SWITCH_MARGIN);
+                        let upper = self.best_depth(self.alpha_upper(), MAX_K).1;
+                        let too_slow = self.drafter_has_state && settled && upper * self.cost_ms[0] <= 1.0 + SWITCH_MARGIN;
+                        self.probe_interval = if self.probe_hits == 0 || too_slow {
+                            PROBE_MAX.min(self.probe_interval * 2)
+                        } else {
+                            PROBE_MIN
+                        };
                         // The probe's verdict decides the next round, not the depth it probed at.
                         self.cur_k = 0;
                     }
@@ -438,6 +453,21 @@ mod tests {
             ak.observe(&Outcome { route: c.route, offered: c.k, matched: m, emitted: m + 1, round_ms: ms });
         }
         assert!(deep >= 40, "{deep}");
+    }
+
+    #[test]
+    fn a_drafter_that_costs_more_than_it_saves_is_dropped() {
+        // Every draft is accepted, but a round of four costs more than five plain steps.
+        let mut ak = AdaptiveK::new(true);
+        ak.begin_request();
+        let mut late = 0;
+        for i in 0..200 {
+            let c = ak.decide(&Input { max_k: 12, base_k: 4, copy_len: 0, max_drafts: usize::MAX });
+            let round_ms = if c.k == 0 { 22.0 } else { 30.0 * (c.k + 1) as f32 };
+            ak.observe(&Outcome { route: c.route, offered: c.k, matched: c.k, emitted: c.k + 1, round_ms });
+            late += (i >= 100 && c.k > 0) as usize;
+        }
+        assert!(late <= 12, "{late}");
     }
 
     #[test]

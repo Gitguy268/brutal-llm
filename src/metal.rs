@@ -213,6 +213,11 @@ impl Gpu {
         msg![u64; self.device, "recommendedMaxWorkingSetSize"] as usize
     }
 
+    /// Bytes this process has on the GPU now, such as a draft model loaded earlier.
+    fn allocated(&self) -> usize {
+        msg![usize; self.device, "currentAllocatedSize"]
+    }
+
     fn max_buffer(&self) -> usize {
         msg![usize; self.device, "maxBufferLength"]
     }
@@ -613,6 +618,7 @@ impl MetalModel {
             return Err(format!("the Metal kernels do not cover head_dim={} rope_dim={} dim={}", c.head_dim, c.rope_dim, c.dim));
         }
         let gpu = Gpu::new()?;
+        let used_before = gpu.allocated();
         let b = PREFILL.min(c.max_seq_len).next_multiple_of(32);
         let kv_cap = c.max_seq_len.next_multiple_of(32);
         let (q_dim, kv_dim) = (c.n_heads * c.head_dim, c.n_kv_heads * c.head_dim);
@@ -654,7 +660,7 @@ impl MetalModel {
         let kv_bytes = c.n_layers * kv_cap * kv_dim * 4;
         let other = total - expert_bytes + kv_bytes + (gpu_bytes(&s));
         // Everything goes in place while it stays inside what Apple recommends for the GPU.
-        let limit = (gpu.working_set() / 100 * 97).saturating_sub(other);
+        let limit = (gpu.working_set() / 100 * 97).saturating_sub(other + used_before);
         let budget = if opts.ram_cache_mb > 0 {
             opts.ram_cache_mb << 20
         } else if expert_bytes <= limit {
