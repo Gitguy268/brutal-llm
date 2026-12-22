@@ -1,3 +1,4 @@
+// Changed for brutal-llm in 2026; see NOTICE.
 use std::sync::Arc;
 
 use crate::cuda::{CudaContext, GpuBuf, MappedPinnedBuf};

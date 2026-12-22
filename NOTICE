@@ -1,0 +1,43 @@
+brutal-llm
+Copyright 2026 Rohit Patil and the FerrousLLM contributors
+Copyright 2026 Lucas Van De Weerd
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+FerrousLLM
+  https://github.com/rohitrppatil9188/ferrous-llm (Apache-2.0)
+  brutal-llm starts from FerrousLLM at commit b1efbd9 and keeps its git history. The CUDA kernels,
+  the model code for NVIDIA GPUs, the GGUF reader, the tokenizer and the x86 CPU code are its work.
+  The Linux port in it is by Jan De Landtsheer. Files changed here say so on their first line.
+
+NeuralSplice
+  https://github.com/joshuaswarren/neuralsplice (Apache-2.0)
+  Copyright 2026 Joshua Warren
+  src/reflex.rs is a Rust port of its adaptive_k.zig, with the changes listed in that file.
+
+llama.cpp and ggml
+  https://github.com/ggml-org/llama.cpp (MIT)
+  The matrix multiplication for prompts in kernels/brutal.metal follows the layout of ggml's Metal
+  kernel_mul_mm. Its licence:
+
+  MIT License
+
+  Copyright (c) 2023-2026 The ggml authors
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.

@@ -1,56 +1,32 @@
-# Contributing to FerrousLLM
+# Contributing
 
-Thank you for your interest in contributing to **FerrousLLM**! Whether you want to submit a GPU benchmark report, add a new model architecture, optimize a CUDA/AVX kernel, or help port the engine to Linux, contributions are welcome.
+Bug reports, fixes and measurements from other machines are welcome.
 
----
+## Build and test
 
-## Core Design Rules
+You need Rust 1.89 or newer. For the CUDA backend you also need `nvcc`, found through `CUDA_PATH`,
+`/usr/local/cuda`, `/opt/cuda` or `PATH`.
 
-Before opening a Pull Request, please keep these core project principles in mind:
-
-1. **Zero External Cargo Crates:** `Cargo.toml` intentionally has **0** third-party crate dependencies (`std` + Win32/CUDA driver FFI only). Please do not add external Rust crates.
-2. **Verify Math Against FP32 Reference:** Any new quantization format, CUDA kernel, SIMD kernel, or attention/MoE op must include a unit test validating numerical accuracy against an FP32 reference implementation.
-3. **Never Compromise Memory Safety Headroom:** FerrousLLM is built to run safely on constrained consumer laptops (4 GB VRAM + 16 GB RAM). Changes must never cause runaway OS swap thrashing or OOM crashes — always enforce safe VRAM/RAM reserves.
-4. **Honest Benchmarks Only:** Never fake, extrapolate, or cherry-pick numbers. Include cold-start/TTFT, steady-state decode T/s, peak VRAM/RAM, and hardware specs.
-
----
-
-## High-Impact Areas Looking for Contributions
-
-- **New Model Architectures:** Gemma 4 (`gemma4`), `qwen35moe`, Vision/Multimodal (`mmproj` CLIP/SigLIP/Qwen-VL).
-- **Kernel Optimizations:** 2-row / warp-register LUT fast paths for dense I-quants (`IQ4_XS`, `IQ3_XXS`, `IQ2_XXS`), Linux `io_uring` async path.
-- **Cross-Platform Expansion:** Vulkan Compute / AMD & Intel GPU support, macOS / Apple Silicon Metal, CPU-only fallback without NVIDIA driver.
-- **Hardware Benchmarks:** Real-world `bench` reports on RTX 20xx, 30xx, 40xx, and 50xx GPUs (Windows & Linux) using our [Hardware Benchmark Issue Template](.github/ISSUE_TEMPLATE/hardware_benchmark.md) or [Discussions #15](https://github.com/rohitrppatil9188/ferrous-llm/discussions/15).
-
----
-
-## Local Development Setup (Windows x64 & Linux x86-64)
-
-### Prerequisites
-- [Rust](https://rustup.rs/) (`rustc >= 1.85`, edition 2024)
-- **Windows:** Visual Studio C++ Build Tools (MSVC) + [NVIDIA CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) (`nvcc` in `CUDA_PATH` or `PATH`)
-- **Linux:** Standard C/C++ toolchain + NVIDIA CUDA Toolkit (`nvcc` auto-discovered via `CUDA_PATH`, `/opt/cuda`, `/usr/local/cuda`, or `PATH`)
-
-### Build & Run Tests
-
-```bash
-# Build optimized release binary (universal sm_75 PTX by default)
+```sh
 cargo build --release
-
-# Optional: compile specifically for your local GPU architecture
-# FERROUS_CUDA_ARCH=sm_86 cargo build --release   # RTX 30xx
-# FERROUS_CUDA_ARCH=sm_89 cargo build --release   # RTX 40xx
-# FERROUS_CUDA_ARCH=sm_120 cargo build --release  # RTX 50xx
-
-# Run the full GPU + CPU mathematical, tokenizer & hardening test suite (19 unit tests; +2 Unix direct-I/O tests on Linux)
-cargo test --release -- --nocapture
+cargo test --release
 ```
 
----
+Tests that need an NVIDIA GPU are skipped in a build without CUDA. With a model and `llama-server`
+from llama.cpp installed, these check a whole model:
 
-## Pull Request Checklist
+```sh
+python3 scripts/compare_llama.py target/release/brutal-llm model.gguf
+python3 scripts/test_server.py target/release/brutal-llm chat-model.gguf
+```
 
-1. Ensure `cargo build --release` succeeds with **0 warnings and 0 errors**.
-2. Ensure `cargo test --release -- --nocapture` passes **100% of unit tests**.
-3. If modifying inference performance or memory scheduling, include **Before vs. After** live `bench` output on at least one real GGUF model.
-4. Keep commits focused, clean, and free of large model files or temporary logs.
+## Rules
+
+- No crates. The standard library and direct system calls only.
+- A new kernel or weight format needs a test against the plain reference code.
+- `--spec auto` must not change greedy output on Metal. The kernel `mv` gives the same bits at every batch size.
+- Speed claims need the command, the machine and both numbers, before and after.
+- Never use so much memory that the system starts to swap.
+
+The code for CUDA comes from [FerrousLLM](https://github.com/rohitrppatil9188/ferrous-llm). A fix there
+that has nothing to do with brutal-llm is best sent to that project too.

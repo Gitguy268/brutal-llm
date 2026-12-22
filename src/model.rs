@@ -1,3 +1,4 @@
+// Changed for brutal-llm in 2026; see NOTICE.
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};

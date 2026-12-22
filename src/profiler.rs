@@ -1,10 +1,5 @@
+// Changed for brutal-llm in 2026; see NOTICE.
 use std::time::Duration;
-
-// Hardware ceilings measured directly on this exact laptop (2026-12-09)
-pub const HW_VRAM_BW_GBS: f64 = 187.21;
-pub const HW_RAM_BW_GBS: f64 = 14.62;
-pub const HW_PCIE_H2D_GBS: f64 = 7.80;
-pub const HW_NVME_QD8_GBS: f64 = 2.08;
 
 #[cfg(windows)]
 mod os_mem {
@@ -272,32 +267,6 @@ impl RunStats {
         }
     }
 
-    /// Theoretical roofline time (s) for the exact bytes transferred across VRAM + RAM + NVMe
-    pub fn roofline_decode_time_s(&self) -> f64 {
-        let t_v = (self.vram_bytes_read as f64 / 1e9) / HW_VRAM_BW_GBS;
-        let t_r = (self.ram_bytes_read as f64 / 1e9) / HW_RAM_BW_GBS;
-        let t_n = (self.nvme_bytes_read as f64 / 1e9) / HW_NVME_QD8_GBS;
-        t_v + t_r + t_n
-    }
-
-    pub fn roofline_tps(&self) -> f64 {
-        let rt = self.roofline_decode_time_s();
-        if rt > 0.0 && self.decode_tokens > 0 {
-            self.decode_tokens as f64 / rt
-        } else {
-            0.0
-        }
-    }
-
-    pub fn bw_utilization_pct(&self) -> f64 {
-        let rt = self.roofline_decode_time_s();
-        if self.decode_time_s > 0.0 && rt > 0.0 {
-            (100.0 * rt / self.decode_time_s).min(100.0)
-        } else {
-            0.0
-        }
-    }
-
     pub fn print_summary(&self, detailed: bool) {
         let (_, peak_ram) = get_process_ram_bytes();
         let peak_ram_mb = peak_ram.max(self.peak_ram_bytes) as f64 / (1024.0 * 1024.0);
@@ -331,11 +300,9 @@ impl RunStats {
             0.0
         };
         eprintln!(
-            "Bandwidth   : {:.1} MB/tok | Achieved VRAM {:.1} GB/s | Roofline {:.1} T/s | Util {:.1}%",
+            "Bandwidth   : {:.1} MB/tok | {:.1} GB/s from GPU memory",
             total_bytes_per_tok,
-            self.achieved_vram_gbs(),
-            self.roofline_tps(),
-            self.bw_utilization_pct()
+            self.achieved_vram_gbs()
         );
         if self.total_expert_lookups() > 0 {
             eprintln!(

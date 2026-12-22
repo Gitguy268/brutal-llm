@@ -1,3 +1,4 @@
+// Changed for brutal-llm in 2026; see NOTICE.
 use std::env;
 #[cfg(windows)]
 use std::ffi::{CStr, CString, c_char, c_int, c_void};

@@ -1,3 +1,4 @@
+// Changed for brutal-llm in 2026; see NOTICE.
 #![allow(dead_code)]
 mod cuda;
 mod deepseek;
@@ -34,7 +35,7 @@ use cuda::CudaContext;
 use gguf::GgufFile;
 use gpu_ops::GpuKernels;
 use model::{LlmModel, LoadOptions};
-use profiler::{HW_NVME_QD8_GBS, HW_RAM_BW_GBS, HW_VRAM_BW_GBS, RunStats};
+use profiler::RunStats;
 use sampler::{Sampler, SamplerConfig};
 use spec::{SpecMode, Speculator, generate, generate_incremental};
 use engine::Engine;
@@ -102,8 +103,8 @@ fn print_usage() {
         r#"brutal-llm: local LLM engine for Metal, CUDA and CPU
 
 USAGE:
-  brutal-llm chat    --model <file.gguf> [OPTIONS]   # Interactive live-streaming chat!
-  brutal-llm serve   --model <file.gguf> [--port 8080] # OpenAI-compatible API on 127.0.0.1
+  brutal-llm chat    --model <file.gguf> [OPTIONS]   # Interactive chat
+  brutal-llm serve   --model <file.gguf> [--port 8080]   # OpenAI-compatible API on 127.0.0.1
   brutal-llm run     --model <file.gguf> [OPTIONS]
   brutal-llm bench   --model <file.gguf> [OPTIONS]
   brutal-llm profile --model <file.gguf> [OPTIONS]
@@ -295,8 +296,6 @@ fn cmd_info(model_path: &str) -> Result<(), String> {
     for (k, (cnt, bytes)) in by_type {
         println!("  {:8}: {:4} tensors ({:7.2} MiB)", k, cnt, bytes as f64 / 1048576.0);
     }
-    println!("Hardware Ceilings (measured):");
-    println!("  Tier 0 VRAM : {:.2} GB/s | Tier 1 RAM : {:.2} GB/s | Tier 2 NVMe QD=8 : {:.2} GB/s", HW_VRAM_BW_GBS, HW_RAM_BW_GBS, HW_NVME_QD8_GBS);
     Ok(())
 }
 

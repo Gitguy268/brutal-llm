@@ -1,3 +1,4 @@
+// Changed for brutal-llm in 2026; see NOTICE.
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use crate::gguf::{GgufFile, GgufValue};

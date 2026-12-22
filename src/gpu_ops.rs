@@ -1,3 +1,4 @@
+// Changed for brutal-llm in 2026; see NOTICE.
 use std::ffi::c_void;
 
 use crate::cuda::{CuDevicePtr, CuFunction, CuModule, CuStream, CudaContext};

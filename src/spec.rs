@@ -1,3 +1,4 @@
+// Changed for brutal-llm in 2026; see NOTICE.
 use std::time::Instant;
 
 use crate::engine::Engine;

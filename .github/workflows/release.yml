@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  kernels:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nvidia-cuda-toolkit
+      - run: CUDA_PATH=/usr cargo build --release
+      - run: mkdir ptx && find target/release/build -name '*.ptx' -exec cp {} ptx/ \; && test "$(ls ptx | wc -l)" = 4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ptx
+          path: ptx
+
+  build:
+    needs: kernels
+    strategy:
+      matrix:
+        include:
+          - { os: macos-latest, name: macos-arm64 }
+          - { os: ubuntu-22.04, name: linux-x86_64 }
+          - { os: windows-latest, name: windows-x86_64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ptx
+          path: ptx
+      - run: BRUTAL_PTX_DIR="$PWD/ptx" cargo build --release
+      - name: Package
+        run: |
+          mkdir out
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a out/brutal-llm-${{ matrix.name }}.zip ./target/release/brutal-llm.exe README.md LICENSE NOTICE
+          else
+            tar czf out/brutal-llm-${{ matrix.name }}.tar.gz -C target/release brutal-llm -C "$PWD" README.md LICENSE NOTICE
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: brutal-llm-${{ matrix.name }}
+          path: out
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: brutal-llm-*
+          path: out
+          merge-multiple: true
+      - run: cd out && sha256sum * > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" out/* --title "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

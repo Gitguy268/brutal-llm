@@ -1,6 +1,0 @@
-=== LIVE TOKENIZER PARITY ARCHIVE (ferrous-llm vs llama-tokenize b13548) ===
-  LFM2.5-8B-A1B-Q6_K              : 20/20 EXACT
-  Qwen3-30B-A3B-Q2_K              : 20/20 EXACT
-  Qwen3-30B-Instruct-2507-Q6_K    : 20/20 EXACT
-  Single-file GGUF Live Total     : 60/60 EXACT
-  (Plus Qwen4-35B-UD-Q6_K verified 20/20 EXACT during unified staging + 12/12 exact prompt token counts in quality/qwen4_llama_exact_tpl.json & 6/6 in speed/speed_part6b.json => 80/80 total.)

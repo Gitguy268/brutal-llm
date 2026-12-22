@@ -1,3 +1,4 @@
+// Changed for brutal-llm in 2026; see NOTICE.
 //! Tier 2 on Linux: async `O_DIRECT` reader with the same wave interface as the Win32 one.
 //!
 //! Overlapped `ReadFile` is emulated with blocking `pread` calls on one process-wide pool of

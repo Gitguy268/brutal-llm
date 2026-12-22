@@ -26,7 +26,9 @@ def post(path, body):
 
 def main():
     exe, model, extra = sys.argv[1], sys.argv[2], sys.argv[3:]
-    server = subprocess.Popen(["llama-server", "-m", model, "--port", str(PORT), "-c", "2048", "-ngl", "99"],
+    # CPU against CPU: both round activations to 8 bits there, which the GPU does not.
+    device = ["--device", "none"] if "cpu" in extra else ["-ngl", "99"]
+    server = subprocess.Popen(["llama-server", "-m", model, "--port", str(PORT), "-c", "2048", *device],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         for _ in range(240):
@@ -47,10 +49,18 @@ def main():
             text = subprocess.run([exe, "run", "-m", model, "--tokens", csv, "-n", "96", *extra], capture_output=True, text=True, check=True).stdout
             n = next((i for i, (a, b) in enumerate(zip(text, ref["content"])) if a != b), min(len(text), len(ref["content"])))
             same = text.strip() == ref["content"].strip()
+            # How sure llama.cpp was at the token where the texts part (0 = a tie).
+            seen, gap = 0, 0.0
+            for t in ref["completion_probabilities"]:
+                seen += len(bytes(t["bytes"]).decode("utf-8", "ignore"))
+                if seen > n:
+                    top = [x["logprob"] for x in t["top_logprobs"]]
+                    gap = top[0] - top[1]
+                    break
             same5 += set(got) == set(want)
             same_text += same
             print(f"{len(ids):4} tokens | top-5 {'same' if set(got) == set(want) else f'{got} vs {want}'}"
-                  f" | text {'same' if same else f'differs after {n} of {len(ref['content'])} characters'}")
+                  f" | text {'same' if same else f'differs after {n} of {len(ref['content'])} characters, where the best two tokens were {gap:.2f} apart'}")
         print(f"top-5 {same5}/{len(PROMPTS)}, greedy text {same_text}/{len(PROMPTS)}")
     finally:
         server.terminate()

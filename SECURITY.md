@@ -1,35 +1,14 @@
-# Security Policy
+# Security
 
-## Local-First Design
+Please report a vulnerability through
+[GitHub's private reporting](https://github.com/Gitguy268/brutal-llm/security/advisories/new), not in a
+public issue. Include the version, the system and a way to reproduce it. Only the latest release gets fixes.
 
-**FerrousLLM** is a 100% offline, local inference engine:
-- It makes **zero outbound network requests** and sends **zero telemetry**.
-- Model `.gguf` files are opened **read-only** (`GENERIC_READ` / `FILE_FLAG_NO_BUFFERING`) and are never modified on disk.
-- No external third-party Cargo crates are linked into the binary.
+Of most interest are:
 
----
+- GGUF files that cause memory errors. The files are untrusted input, and the loader uses `unsafe` code.
+- Ways around the server's limits: it listens on 127.0.0.1 only, and refuses requests with a foreign
+  `Origin` or `Host`, bodies over 8 MB and deeply nested JSON.
 
-## Supported Versions
-
-| Version | Supported |
-| :--- | :--- |
-| `0.3.x` (Latest) | Yes |
-| `< 0.3.0` | No |
-
----
-
-## Reporting a Vulnerability
-
-Because FerrousLLM parses untrusted binary `.gguf` files and uses `unsafe` Rust for CUDA FFI, SIMD intrinsics, and Win32 Direct I/O, we take memory-safety and parser bugs seriously (e.g., out-of-bounds reads/writes, integer overflows in GGUF tensor/metadata parsing, or path traversal bugs).
-
-**Please do not report security vulnerabilities in public GitHub Issues.**
-
-Instead, please report them privately using GitHub's built-in **Private Vulnerability Reporting**:
-- Open a private advisory at: **[Report a vulnerability](https://github.com/rohitrppatil9188/ferrous-llm/security/advisories/new)**
-
-Please include:
-1. A description of the vulnerability and potential impact.
-2. Steps to reproduce (or a minimal malformed GGUF / CLI reproducer).
-3. Your OS, GPU, NVIDIA driver version, and FerrousLLM version (`v0.3.0` or commit hash).
-
-We will acknowledge reports as quickly as possible and coordinate a fix before public disclosure.
+The server has no password. Any program on the same computer can use it, so do not forward its port to
+a network. brutal-llm makes no network requests of its own and never writes to model files.

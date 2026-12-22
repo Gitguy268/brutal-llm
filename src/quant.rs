@@ -1,3 +1,4 @@
+// Changed for brutal-llm in 2026; see NOTICE.
 #![allow(unsafe_op_in_unsafe_fn, dead_code)]
 use std::cell::UnsafeCell;
 use std::sync::{Arc, Condvar, Mutex};

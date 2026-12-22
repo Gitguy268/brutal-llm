@@ -20,7 +20,3 @@
 Thumbs.db
 __pycache__/
 *.pyc
-
-# Local personal/handoff notes (never commit to public repo)
-HANDOFF_CONTEXT.md
-IMPROVEMENTS.md
