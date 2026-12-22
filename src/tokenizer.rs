@@ -598,6 +598,12 @@ impl Ord for SpmBigram {
 /// Pure Rust Byte-Level BPE & SentencePiece (SPM) Tokenizer
 /// Supports GPT-2/Qwen2/Qwen3/Qwen3.5/Qwen4/LFM2/Llama3/Phi-4/DeepSeek/Moonlight (BPE)
 /// AND Gemma 2 / Gemma 3 / Llama 2 (SentencePiece `llama` model)!
+/// One turn of a conversation; `role` is system, user or assistant.
+pub struct Message {
+    pub role: String,
+    pub content: String,
+}
+
 pub struct Tokenizer {
     pub vocab: Vec<String>,
     pub token_to_id: HashMap<String, u32>,
@@ -624,6 +630,36 @@ pub struct Tokenizer {
     pub is_ds_fullwidth_chat: bool,
     byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
+}
+
+/// Builds a prompt from control tokens and plain text. Neighbouring text is encoded in one go.
+struct Turns<'a> {
+    t: &'a Tokenizer,
+    ids: Vec<u32>,
+    plain: String,
+    seen_plain: bool,
+}
+
+impl Turns<'_> {
+    fn flush(&mut self) {
+        if !self.plain.is_empty() {
+            let text = std::mem::take(&mut self.plain);
+            self.t.encode_plain_segment(&text, !self.seen_plain, &mut self.ids);
+            self.seen_plain = true;
+        }
+    }
+
+    fn token(&mut self, name: &str) -> Result<&mut Self, String> {
+        self.flush();
+        let id = self.t.token_to_id.get(name).ok_or_else(|| format!("this model has no {name} token for its chat template"))?;
+        self.ids.push(*id);
+        Ok(self)
+    }
+
+    fn text(&mut self, s: &str) -> &mut Self {
+        self.plain.push_str(s);
+        self
+    }
 }
 
 fn build_gpt2_byte_maps() -> ([char; 256], HashMap<char, u8>) {
@@ -957,6 +993,102 @@ impl Tokenizer {
         self.eot_ids.contains(&id)
     }
 
+    /// Llama-architecture models with ChatML tokens (SmolLM2 and others).
+    fn uses_chatml(&self) -> bool {
+        self.arch == "llama" && self.token_to_id.contains_key("<|im_start|>")
+    }
+
+    /// Tokens for a whole conversation, ending where the assistant's reply starts.
+    ///
+    /// Control tokens only come from the template. Text that spells one, such as "<|im_end|>",
+    /// is encoded as ordinary text, so a message cannot end its own turn.
+    pub fn encode_chat(&self, messages: &[Message], think: Option<bool>) -> Result<Vec<u32>, String> {
+        if messages.is_empty() {
+            return Err("messages is empty".into());
+        }
+        let mut c = Turns { t: self, ids: Vec::new(), plain: String::new(), seen_plain: false };
+        let mut list: Vec<(&str, String)> = Vec::new();
+        for m in messages {
+            let mut text = m.content.as_str();
+            // The official templates drop the reasoning of earlier turns.
+            if m.role == "assistant" && self.has_think_template {
+                text = text.rsplit("</think>").next().unwrap_or("").trim_start_matches('\n');
+            }
+            list.push((&m.role, text.to_string()));
+        }
+        // These templates have no system role: the text goes in front of the first user turn.
+        if self.is_mistral_inst || matches!(self.arch.as_str(), "gemma2" | "gemma3") {
+            if list[0].0 == "system" && list.len() > 1 {
+                let (_, system) = list.remove(0);
+                list[0].1 = format!("{system}\n\n{}", list[0].1);
+            }
+        }
+        let chatml = self.uses_chatml() || matches!(self.arch.as_str(), "qwen2" | "qwen3" | "qwen3moe" | "lfm2" | "lfm2moe");
+        if chatml {
+            if self.arch.starts_with("lfm2") {
+                c.ids.extend(self.bos_id);
+            }
+            for (role, text) in &list {
+                c.token("<|im_start|>")?.text(role).text("\n").text(text).token("<|im_end|>")?.text("\n");
+            }
+            c.token("<|im_start|>")?.text("assistant\n");
+            if think == Some(false) && (self.has_think_template || self.arch.starts_with("lfm2")) {
+                let end = if self.arch.starts_with("lfm2") { "\n" } else { "\n\n" };
+                c.flush();
+                c.ids.extend(self.encode(&format!("<think>\n\n</think>{end}"), Some(false)));
+            }
+        } else if self.is_mistral_inst {
+            c.ids.extend(self.bos_id);
+            for (role, text) in &list {
+                if *role == "assistant" {
+                    c.text(text).token("</s>")?;
+                } else {
+                    c.token("[INST]")?.text(text).token("[/INST]")?;
+                }
+            }
+        } else {
+            match self.arch.as_str() {
+                "llama" if self.token_to_id.contains_key("<|start_header_id|>") => {
+                    c.token("<|begin_of_text|>")?;
+                    let open = list.iter().map(|(r, t)| (*r, Some(t))).chain([("assistant", None)]);
+                    for (role, text) in open {
+                        c.token("<|start_header_id|>")?.text(role).token("<|end_header_id|>")?.text("\n\n");
+                        if let Some(text) = text {
+                            c.text(text).token("<|eot_id|>")?;
+                        }
+                    }
+                }
+                "gemma2" | "gemma3" => {
+                    c.token("<bos>")?;
+                    for (role, text) in &list {
+                        let role = if *role == "assistant" { "model" } else { "user" };
+                        c.token("<start_of_turn>")?.text(role).text("\n").text(text).token("<end_of_turn>")?.text("\n");
+                    }
+                    c.token("<start_of_turn>")?.text("model\n");
+                }
+                "phi3" => {
+                    for (role, text) in &list {
+                        c.token(&format!("<|{role}|>"))?.text(text).token("<|end|>")?;
+                    }
+                    c.token("<|assistant|>")?;
+                }
+                "gpt-oss" => {
+                    for (role, text) in &list {
+                        c.token("<|start|>")?.text(role);
+                        if *role == "assistant" {
+                            c.token("<|channel|>")?.text("final");
+                        }
+                        c.token("<|message|>")?.text(text).token("<|end|>")?;
+                    }
+                    c.token("<|start|>")?.text("assistant").token("<|channel|>")?.text("final").token("<|message|>")?;
+                }
+                other => return Err(format!("no chat template for this {other} model; use /v1/completions")),
+            }
+        }
+        c.flush();
+        Ok(c.ids)
+    }
+
     /// Format a user prompt with the model's exact official chat template (when `--chat` is enabled).
     /// Does NOT inject an unsolicited default system prompt (matching official Jinja / llama.cpp / Ollama).
     pub fn format_chat(&self, user_prompt: &str, system: Option<&str>) -> String {
@@ -1051,7 +1183,13 @@ impl Tokenizer {
                 format!("{sys_block}<|start|>user<|message|>{user_prompt}<|end|><|start|>assistant<|channel|>final<|message|>")
             }
             "llama" => {
-                if self.is_mistral_inst {
+                if self.uses_chatml() {
+                    let sys_block = match sys_opt {
+                        Some(sys) => format!("<|im_start|>system\n{sys}<|im_end|>\n"),
+                        None => String::new(),
+                    };
+                    format!("{sys_block}<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n")
+                } else if self.is_mistral_inst {
                     match sys_opt {
                         Some(sys) => format!("[INST]{sys}\n\n{user_prompt}[/INST]"),
                         None => format!("[INST]{user_prompt}[/INST]"),
@@ -1119,7 +1257,9 @@ impl Tokenizer {
                 format!("<|end|><|start|>user<|message|>{user_prompt}<|end|><|start|>assistant<|channel|>final<|message|>")
             }
             "llama" => {
-                if self.is_mistral_inst {
+                if self.uses_chatml() {
+                    format!("<|im_end|>\n<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n")
+                } else if self.is_mistral_inst {
                     format!("</s>[INST]{user_prompt}[/INST]")
                 } else {
                     format!("<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n{user_prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n")

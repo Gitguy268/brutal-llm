@@ -106,7 +106,7 @@ pub fn generate(
     max_new_tokens: usize,
     sampler: &mut Sampler,
     spec: &mut Speculator,
-    on_token: impl FnMut(u32, &Tokenizer),
+    on_token: impl FnMut(u32, &Tokenizer) -> bool,
 ) -> Result<(Vec<u32>, RunStats), String> {
     let mut history = Vec::new();
     generate_incremental(
@@ -122,6 +122,8 @@ pub fn generate(
     )
 }
 
+/// `on_token` returns false to stop early.
+///
 /// Incremental generation loop: when `reset_kv == false`, preserves existing KV cache & ShortConv
 /// state for instant multi-turn interactive chat while keeping Tier 0 VRAM experts 100% hot!
 #[allow(clippy::too_many_arguments)]
@@ -134,7 +136,7 @@ pub fn generate_incremental(
     max_new_tokens: usize,
     sampler: &mut Sampler,
     spec: &mut Speculator,
-    mut on_token: impl FnMut(u32, &Tokenizer),
+    mut on_token: impl FnMut(u32, &Tokenizer) -> bool,
 ) -> Result<(Vec<u32>, RunStats), String> {
     let mut stats = RunStats::default();
     if prompt_tokens.is_empty() {
@@ -210,8 +212,8 @@ pub fn generate_incremental(
     // Emit first generated token from prompt eval
     history.push(first_tok);
     generated.push(first_tok);
-    on_token(first_tok, target.tokenizer());
-    if target.tokenizer().is_stop(first_tok) || generated.len() >= max_new_tokens {
+    let go = on_token(first_tok, target.tokenizer());
+    if !go || target.tokenizer().is_stop(first_tok) || generated.len() >= max_new_tokens {
         target.update_peak_mem(&mut stats);
         return Ok((generated, stats));
     }
@@ -288,12 +290,12 @@ pub fn generate_incremental(
                 steady_start_toks = stats.decode_tokens;
                 first5_recorded = true;
             }
-            on_token(next_tok, target.tokenizer());
+            let go = on_token(next_tok, target.tokenizer());
             if spec.mode == SpecMode::Auto {
                 let round_ms = dur_s(t_round.elapsed()) as f32 * 1e3;
                 spec.policy.observe(&Outcome { route: Route::Mono, offered: 0, matched: 0, emitted: 1, round_ms });
             }
-            if target.tokenizer().is_stop(next_tok) {
+            if !go || target.tokenizer().is_stop(next_tok) {
                 break;
             }
         } else {
@@ -331,8 +333,8 @@ pub fn generate_incremental(
                     history.push(target_tok);
                     generated.push(target_tok);
                     stats.decode_tokens += 1;
-                    on_token(target_tok, target.tokenizer());
-                    if target.tokenizer().is_stop(target_tok) || generated.len() >= max_new_tokens {
+                    let go = on_token(target_tok, target.tokenizer());
+                    if !go || target.tokenizer().is_stop(target_tok) || generated.len() >= max_new_tokens {
                         stopped = true;
                         break;
                     }
@@ -384,7 +386,7 @@ pub fn generate_incremental(
                     first5_recorded = true;
                 }
                 cur_tok = bonus_tok;
-                on_token(bonus_tok, target.tokenizer());
+                let go = on_token(bonus_tok, target.tokenizer());
                 if spec.mode == SpecMode::Auto {
                     spec.policy.observe(&Outcome {
                         route,
@@ -394,7 +396,7 @@ pub fn generate_incremental(
                         round_ms: dur_s(t_round.elapsed()) as f32 * 1e3,
                     });
                 }
-                if target.tokenizer().is_stop(bonus_tok) {
+                if !go || target.tokenizer().is_stop(bonus_tok) {
                     break;
                 }
             } else {

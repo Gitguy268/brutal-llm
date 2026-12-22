@@ -9,6 +9,7 @@ mod gguf;
 mod gpu_ops;
 mod host;
 mod iq_tables;
+mod json;
 #[cfg(target_os = "macos")]
 mod metal;
 mod model;
@@ -18,6 +19,7 @@ mod qwen35;
 mod qwen4;
 mod reflex;
 mod sampler;
+mod serve;
 mod spec;
 mod tiered;
 mod tokenizer;
@@ -101,6 +103,7 @@ fn print_usage() {
 
 USAGE:
   brutal-llm chat    --model <file.gguf> [OPTIONS]   # Interactive live-streaming chat!
+  brutal-llm serve   --model <file.gguf> [--port 8080] # OpenAI-compatible API on 127.0.0.1
   brutal-llm run     --model <file.gguf> [OPTIONS]
   brutal-llm bench   --model <file.gguf> [OPTIONS]
   brutal-llm profile --model <file.gguf> [OPTIONS]
@@ -122,6 +125,7 @@ OPTIONS:
   --vram-mb <N>         Explicit VRAM budget in MiB (0 = auto)
   --ram-mb <N>          Explicit RAM expert cache budget in MiB (0 = auto)
   --threads <N>         CPU worker threads for RAM experts (0 = auto)
+  --port <N>            Port for `serve` (default: 8080)
   --backend <NAME>      auto | metal | cuda | cpu (default: auto)
   --spec <MODE>         Speculative decoding: auto | none | ngram | draft | mtp | dflash2
                         (default: auto for greedy output on Metal and CPU, otherwise none)
@@ -164,6 +168,7 @@ struct CliArgs {
     runs: usize,
     cpu_only: bool,
     backend: String,
+    port: u16,
     think: Option<bool>,
     preload: bool,
 }
@@ -181,6 +186,7 @@ fn parse_args() -> Result<CliArgs, String> {
     }
 
     let is_chat_cmd = cmd == "chat";
+    let cmd_is_serve = cmd == "serve";
     let mut cli = CliArgs {
         cmd,
         model: String::new(),
@@ -194,7 +200,7 @@ fn parse_args() -> Result<CliArgs, String> {
         chat: is_chat_cmd,
         max_tokens: if is_chat_cmd { 512 } else { 128 },
         ctx: 2048,
-        temp: if is_chat_cmd { 0.7 } else { 0.0 },
+        temp: if is_chat_cmd || cmd_is_serve { 0.7 } else { 0.0 },
         top_k: 40,
         top_p: 0.9,
         repeat_penalty: if is_chat_cmd { 1.08 } else { 1.0 },
@@ -209,6 +215,7 @@ fn parse_args() -> Result<CliArgs, String> {
         runs: 2,
         cpu_only: false,
         backend: "auto".to_string(),
+        port: 8080,
         think: None,
         preload: true,
     };
@@ -249,6 +256,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--spec-k" => { cli.spec_k = next(i)?.parse().map_err(|_| "bad --spec-k")?; i += 2; }
             "--runs" => { cli.runs = next(i)?.parse().map_err(|_| "bad --runs")?; i += 2; }
             "--backend" => { cli.backend = next(i)?; i += 2; }
+            "--port" => { cli.port = next(i)?.parse().map_err(|_| "bad --port")?; i += 2; }
             "--cpu-only" => { cli.cpu_only = true; i += 1; }
             "--think" => { cli.think = Some(true); i += 1; }
             "--no-think" => { cli.think = Some(false); i += 1; }
@@ -465,6 +473,10 @@ fn run_main() -> Result<(), String> {
         arch_str
     };
 
+    if cli.cmd == "serve" && matches!(peek_arch.as_str(), "deepseek2" | "qwen35" | "qwen4exp") {
+        return Err(format!("`serve` does not support the {peek_arch} architecture yet; use `chat` or `run`"));
+    }
+
     let (cuda, kernels) = match pick_backend(&cli)? {
         Backend::Cuda(cuda, kernels) => (cuda, kernels),
         Backend::Host(model) => {
@@ -476,7 +488,7 @@ fn run_main() -> Result<(), String> {
                 None => None,
             };
             // Greedy output is the same with or without drafts, so the tuned mode is the default.
-            let mode = if cli.spec.is_empty() && cli.temp <= 0.0 { SpecMode::Auto } else { spec_mode };
+            let mode = if cli.spec.is_empty() && (cli.temp <= 0.0 || cli.cmd == "serve") { SpecMode::Auto } else { spec_mode };
             return run_engine(&cli, model, draft, mode);
         }
     };
@@ -1277,6 +1289,16 @@ fn run_engine(
     };
 
     match cli.cmd.as_str() {
+        "serve" => {
+            let file = std::path::Path::new(&cli.model).file_stem().unwrap_or_default();
+            let settings = serve::Settings {
+                port: cli.port,
+                model_name: file.to_string_lossy().into_owned(),
+                sampling: sampler_cfg,
+                think: cli.think,
+            };
+            serve::run(settings, model, draft_model, spec)
+        }
         "logits" => {
             if prompt_tokens.is_empty() {
                 return Err("Empty prompt for logits subcommand".into());
@@ -1394,7 +1416,10 @@ fn run_engine(
                     max_gen,
                     &mut sampler,
                     &mut spec,
-                    |tok, tkr| printer.push_token(tok, tkr),
+                    |tok, tkr| {
+                        printer.push_token(tok, tkr);
+                        true
+                    },
                 )?;
                 printer.finish();
                 has_turn = true;
@@ -1436,7 +1461,10 @@ fn run_engine(
                 cli.max_tokens,
                 &mut sampler,
                 &mut spec,
-                |tok, tkr| printer.push_token(tok, tkr),
+                |tok, tkr| {
+                        printer.push_token(tok, tkr);
+                        true
+                    },
             )?;
             printer.finish();
             stats.print_summary(false);
@@ -1451,7 +1479,7 @@ fn run_engine(
                 cli.max_tokens,
                 &mut sampler,
                 &mut spec,
-                |_, _| {},
+                |_, _| true,
             )?;
             println!("{}", model.tokenizer().decode(&gen_toks));
             stats.print_summary(true);
@@ -1480,7 +1508,7 @@ fn run_engine(
                         cli.max_tokens,
                         &mut sampler,
                         &mut spec,
-                        |_, _| {},
+                        |_, _| true,
                     )?;
                     let dec = model.tokenizer().decode(&toks_out);
                     sum_tps += stats.decode_tps();
@@ -1548,7 +1576,7 @@ fn run_engine(
                         max_gen,
                         &mut sampler,
                         &mut spec,
-                        |_, _| {},
+                        |_, _| true,
                     )?;
                     let dec = model.tokenizer().decode(&toks_out);
                     sum_tps += stats.decode_tps();
@@ -1587,7 +1615,7 @@ fn run_engine(
                     cli.max_tokens,
                     &mut sampler,
                     &mut spec,
-                    |_, _| {},
+                    |_, _| true,
                 )?;
                 let tps = stats.decode_tps();
                 if tps > best_tps {

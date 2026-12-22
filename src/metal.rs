@@ -169,6 +169,8 @@ struct Gpu {
     device: Id,
     queue: Id,
     library: Id,
+    /// Signalled by the GPU and the CPU in turn while experts are streamed.
+    event: Id,
     pipes: RefCell<HashMap<PipeKey, Id>>,
 }
 
@@ -198,7 +200,8 @@ impl Gpu {
             return Err(format!("Metal kernels did not compile: {}", error_text(err)));
         }
         let queue = msg![Id; device, "newCommandQueue"];
-        Ok(Self { device, queue, library, pipes: RefCell::default() })
+        let event = msg![Id; device, "newSharedEvent"];
+        Ok(Self { device, queue, library, event, pipes: RefCell::default() })
     }
 
     fn name(&self) -> String {
@@ -266,7 +269,6 @@ impl Gpu {
     fn begin(&self) -> Pass<'_> {
         let pool = Pool::new();
         let cb = msg![Id; self.queue, "commandBuffer"];
-        const CONCURRENT: usize = 1;
         let enc = msg![Id; cb, "computeCommandEncoderWithDispatchType:"; CONCURRENT => usize];
         Pass { gpu: self, cb, enc, _pool: pool }
     }
@@ -278,6 +280,7 @@ impl Drop for Gpu {
             for &p in self.pipes.borrow().values() {
                 objc_release(p);
             }
+            objc_release(self.event);
             objc_release(self.library);
             objc_release(self.queue);
             objc_release(self.device);
@@ -285,6 +288,7 @@ impl Drop for Gpu {
     }
 }
 
+const CONCURRENT: usize = 1;
 const PAGE: usize = 16384;
 /// Largest batch the `mv` kernels take; above it `mm` is used, and only for prompts.
 const MV_MAX: usize = 16;
@@ -374,16 +378,36 @@ impl Pass<'_> {
 
     /// Run everything encoded so far and wait for it.
     fn finish(self) -> Result<(), String> {
+        self.commit();
+        self.wait()
+    }
+
+    fn commit(&self) {
         msg![(); self.enc, "endEncoding"];
-        let t0 = Instant::now();
         msg![(); self.cb, "commit"];
+    }
+
+    fn wait(&self) -> Result<(), String> {
         msg![(); self.cb, "waitUntilCompleted"];
-        if std::env::var("DBG").is_ok() { eprintln!("wall {:.2} gpu {:.2} ms", dur_s(t0.elapsed())*1e3, (msg![f64; self.cb, "GPUEndTime"] - msg![f64; self.cb, "GPUStartTime"])*1e3); }
-        const ERROR: usize = 5;
-        if msg![usize; self.cb, "status"] == ERROR {
+        if self.failed() {
             return Err(format!("Metal command failed: {}", error_text(msg![Id; self.cb, "error"])));
         }
         Ok(())
+    }
+
+    fn failed(&self) -> bool {
+        const ERROR: usize = 5;
+        msg![usize; self.cb, "status"] == ERROR
+    }
+
+    /// Hand over to the CPU: signal `value`, then hold the GPU until the CPU sets `value + 1`.
+    /// Far cheaper than ending the command buffer, which lets the GPU go idle.
+    fn hand_over(&mut self, value: u64) {
+        let event = self.gpu.event;
+        msg![(); self.enc, "endEncoding"];
+        msg![(); self.cb, "encodeSignalEvent:value:"; event => Id, value => u64];
+        msg![(); self.cb, "encodeWaitForEvent:value:"; event => Id, value + 1 => u64];
+        self.enc = msg![Id; self.cb, "computeCommandEncoderWithDispatchType:"; CONCURRENT => usize];
     }
 }
 
@@ -566,6 +590,8 @@ pub struct MetalModel {
     stream: Option<RefCell<Stream>>,
     s: Scratch,
     pos: usize,
+    /// Last value of the shared event.
+    tick: u64,
     max_batch: usize,
     kv_cap: usize,
     bytes: usize,
@@ -629,12 +655,15 @@ impl MetalModel {
         let total: usize = m.gguf.tensors.values().map(|t| t.nbytes).sum();
         let kv_bytes = c.n_layers * kv_cap * kv_dim * 4;
         let other = total - expert_bytes + kv_bytes + (gpu_bytes(&s));
+        // Everything goes in place while it stays inside what Apple recommends for the GPU.
+        let limit = (gpu.working_set() / 100 * 97).saturating_sub(other);
         let budget = if opts.ram_cache_mb > 0 {
             opts.ram_cache_mb << 20
+        } else if expert_bytes <= limit {
+            limit
         } else {
-            // Leave 2 GiB of what is free now to macOS and other programs.
-            let free = (get_system_ram_bytes().0 as usize).saturating_sub(2 << 30);
-            free.min(gpu.working_set() / 10 * 9).saturating_sub(other)
+            // A streaming cache may use what is free now, minus 2 GiB for macOS and other programs.
+            limit.min((get_system_ram_bytes().0 as usize).saturating_sub(other + (2 << 30)))
         };
         let mut weights = Vec::new();
         let mut places: HashMap<String, At> = HashMap::new();
@@ -731,6 +760,7 @@ impl MetalModel {
             stream: stream.map(RefCell::new),
             s,
             pos: 0,
+            tick: 0,
             max_batch: b.min(c.max_seq_len),
             kv_cap,
             gpu,
@@ -898,6 +928,7 @@ impl MetalModel {
         let (b, dim) = (tokens.len(), self.m.cfg.dim);
         self.m.embed(tokens, &mut self.s.x.slice::<f32>()[..b * dim])?;
         self.m.rope_table(self.pos, b, self.s.rope.slice());
+        let stream = self.stream.is_some();
         let mut p = self.gpu.begin();
         for (i, l) in self.layers.iter().enumerate() {
             self.attention(&p, l, b);
@@ -913,6 +944,11 @@ impl MetalModel {
                     p.barrier();
                     self.add(&p, b);
                 }
+                Mlp::Moe { route, ex } if stream && b <= MV_MAX => {
+                    self.route(&p, route, b);
+                    p.hand_over(self.tick + 2 * i as u64 + 1);
+                    self.experts_by_row(&p, ex, &self.s.identity, &self.s.offs, MV_MAX * self.m.cfg.n_experts_used, b);
+                }
                 Mlp::Moe { route, ex } => p = self.moe(p, i, route, ex, b, is_decode, stats)?,
             }
         }
@@ -920,20 +956,27 @@ impl MetalModel {
         self.norm(&p, self.s.x.at((b - rows) * dim * 4), &self.out_norm, self.s.h.at(0), rows);
         p.barrier();
         self.out.mul(&p, self.out.at, self.s.h.at(0), self.s.logits.at(0), rows);
-        p.finish()?;
+        p.commit();
+        let served = if stream && b <= MV_MAX { self.serve_misses(&p, b, is_decode, stats) } else { Ok(()) };
+        let ran = p.wait();
+        drop(p);
+        // Also after an error: the event has moved on.
+        self.tick += 2 * self.layers.len() as u64;
+        ran?;
+        served?;
         self.pos += b;
         Ok(rows)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn moe<'a>(&'a self, p: Pass<'a>, l: usize, route: &Mat, ex: &Experts, b: usize, decode: bool, stats: &mut RunStats) -> Result<Pass<'a>, String> {
-        let (n, k) = (self.m.cfg.n_experts, self.m.cfg.n_experts_used);
+        let n = self.m.cfg.n_experts;
         self.route(&p, route, b);
         if b <= MV_MAX && self.stream.is_none() {
             self.experts_by_row(&p, ex, &self.s.ids, &ex.offs, n, b);
             return Ok(p);
         }
-        // The CPU needs the routing result: to find misses, or to group rows by expert.
+        // Rows are grouped by expert on the CPU, which also loads the missing experts.
         p.finish()?;
         let groups = self.group_rows(b);
         let mut places = Vec::new();
@@ -942,19 +985,43 @@ impl MetalModel {
             places = st.borrow_mut().fetch(l, n, ex, &experts, stats, decode)?;
         }
         let p = self.gpu.begin();
-        if b <= MV_MAX {
-            let offs = self.s.offs.slice::<u64>();
-            for (z, &e) in self.s.ids.slice::<i32>()[..b * k].iter().enumerate() {
-                let g = groups.binary_search_by_key(&(e as usize), |g| g.0).unwrap();
-                for i in 0..3 {
-                    offs[i * MV_MAX * k + z] = places[g][i];
-                }
-            }
-            self.experts_by_row(&p, ex, &self.s.identity, &self.s.offs, MV_MAX * k, b);
-        } else {
-            self.experts_by_group(&p, ex, &groups, &places, b);
-        }
+        self.experts_by_group(&p, ex, &groups, &places, b);
         Ok(p)
+    }
+
+    /// The CPU side of `hand_over`: load each layer's missing experts and tell the GPU where they are.
+    fn serve_misses(&self, p: &Pass, b: usize, decode: bool, stats: &mut RunStats) -> Result<(), String> {
+        let (n, k) = (self.m.cfg.n_experts, self.m.cfg.n_experts_used);
+        let mut st = self.stream.as_ref().unwrap().borrow_mut();
+        let mut result = Ok(());
+        for (l, layer) in self.layers.iter().enumerate() {
+            let Mlp::Moe { ex, .. } = &layer.mlp else { continue };
+            let value = self.tick + 2 * l as u64 + 1;
+            while msg![u64; self.gpu.event, "signaledValue"] < value {
+                if p.failed() {
+                    return Ok(()); // `wait` reports it
+                }
+                std::hint::spin_loop();
+            }
+            // After an error the GPU still has to be released, layer by layer.
+            if result.is_ok() {
+                let ids = &self.s.ids.slice::<i32>()[..b * k];
+                let mut experts: Vec<usize> = ids.iter().map(|&e| e as usize).collect();
+                experts.sort_unstable();
+                experts.dedup();
+                result = st.fetch(l, n, ex, &experts, stats, decode).map(|places| {
+                    let offs = self.s.offs.slice::<u64>();
+                    for (z, &e) in ids.iter().enumerate() {
+                        let g = experts.binary_search(&(e as usize)).unwrap();
+                        for i in 0..3 {
+                            offs[i * MV_MAX * k + z] = places[g][i];
+                        }
+                    }
+                });
+            }
+            msg![(); self.gpu.event, "setSignaledValue:"; value + 1 => u64];
+        }
+        result
     }
 }
 
