@@ -127,7 +127,7 @@ impl CudaApi {
     pub fn load() -> Result<Self, String> {
         let lib = unsafe { open_cuda_lib() };
         if lib.is_null() {
-            return Err("Could not load NVIDIA CUDA driver (nvcuda.dll / libcuda.so.1) — use `--backend vulkan` for AMD/Intel GPUs or `--backend cpu` for CPU-only execution.".into());
+            return Err("no NVIDIA driver found (nvcuda.dll / libcuda.so.1)".into());
         }
         Ok(Self {
             cuInit: load_sym!(lib, "cuInit", _),

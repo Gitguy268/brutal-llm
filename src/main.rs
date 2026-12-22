@@ -4,14 +4,19 @@ mod deepseek;
 mod dflash2;
 #[cfg(unix)]
 mod direct_io_unix;
+mod engine;
 mod gguf;
 mod gpu_ops;
+mod host;
 mod iq_tables;
+#[cfg(target_os = "macos")]
+mod metal;
 mod model;
 mod profiler;
 mod quant;
 mod qwen35;
 mod qwen4;
+mod reflex;
 mod sampler;
 mod spec;
 mod tiered;
@@ -29,7 +34,9 @@ use gpu_ops::GpuKernels;
 use model::{LlmModel, LoadOptions};
 use profiler::{HW_NVME_QD8_GBS, HW_RAM_BW_GBS, HW_VRAM_BW_GBS, RunStats};
 use sampler::{Sampler, SamplerConfig};
-use spec::{SpecMode, generate, generate_incremental};
+use spec::{SpecMode, Speculator, generate, generate_incremental};
+use engine::Engine;
+use host::{CpuModel, HostModel};
 use tokenizer::Tokenizer;
 
 /// Incremental UTF-8 live token streamer (zero garbled multi-byte emojis/punctuation!)
@@ -90,16 +97,16 @@ impl StreamPrinter {
 
 fn print_usage() {
     eprintln!(
-        r#"ferrous-llm — From-scratch Rust + sm_86 CUDA + AVX2/AVX-512 LLM & MoE Inference Engine
+        r#"brutal-llm: local LLM engine for Metal, CUDA and CPU
 
 USAGE:
-  ferrous-llm chat    --model <file.gguf> [OPTIONS]   # Interactive live-streaming chat!
-  ferrous-llm run     --model <file.gguf> [OPTIONS]
-  ferrous-llm bench   --model <file.gguf> [OPTIONS]
-  ferrous-llm profile --model <file.gguf> [OPTIONS]
-  ferrous-llm info    --model <file.gguf>
-  ferrous-llm tokenize --model <file.gguf> --prompt <TEXT> [--chat] [--think|--no-think] [--no-bos]
-  ferrous-llm logits  --model <file.gguf> (--tokens <CSV> | --prompt <TEXT>) [OPTIONS]
+  brutal-llm chat    --model <file.gguf> [OPTIONS]   # Interactive live-streaming chat!
+  brutal-llm run     --model <file.gguf> [OPTIONS]
+  brutal-llm bench   --model <file.gguf> [OPTIONS]
+  brutal-llm profile --model <file.gguf> [OPTIONS]
+  brutal-llm info    --model <file.gguf>
+  brutal-llm tokenize --model <file.gguf> --prompt <TEXT> [--chat] [--think|--no-think] [--no-bos]
+  brutal-llm logits  --model <file.gguf> (--tokens <CSV> | --prompt <TEXT>) [OPTIONS]
 
 OPTIONS:
   --model <PATH>        Path to GGUF v2/v3 model file
@@ -115,14 +122,16 @@ OPTIONS:
   --vram-mb <N>         Explicit VRAM budget in MiB (0 = auto)
   --ram-mb <N>          Explicit RAM expert cache budget in MiB (0 = auto)
   --threads <N>         CPU worker threads for RAM experts (0 = auto)
-  --spec <MODE>         Speculative decoding: none | ngram | draft | mtp | dflash2
+  --backend <NAME>      auto | metal | cuda | cpu (default: auto)
+  --spec <MODE>         Speculative decoding: auto | none | ngram | draft | mtp | dflash2
+                        (default: auto for greedy output on Metal and CPU, otherwise none)
   --draft-model <PATH>  Small GGUF draft model for `--spec draft` or `--spec dflash2`
   --ple <PATH>          Optional Split-2 PLE Engram GGUF for Qwen4-35B-A3B (auto-detected if omitted)
   --spec-k <N>          Draft lookahead tokens K (default: 4)
   --runs <N>            Number of timed runs for `bench` (default: 2)
   --think / --no-think  Enable or suppress <think> reasoning block (when supported)
   --no-preload          Disable startup MoE cache pre-warming (for cold-start A/B tests)
-  --cpu-only            Force tiered CPU/NVMe path for dense layers (testing)
+  --cpu-only            Run on the CPU, without any GPU driver
 "#
     );
 }
@@ -154,6 +163,7 @@ struct CliArgs {
     spec_k: usize,
     runs: usize,
     cpu_only: bool,
+    backend: String,
     think: Option<bool>,
     preload: bool,
 }
@@ -192,12 +202,13 @@ fn parse_args() -> Result<CliArgs, String> {
         vram_mb: 0,
         ram_mb: 0,
         threads: 0,
-        spec: "none".to_string(),
+        spec: String::new(),
         draft_model: None,
         ple_path: None,
         spec_k: 4,
         runs: 2,
         cpu_only: false,
+        backend: "auto".to_string(),
         think: None,
         preload: true,
     };
@@ -237,6 +248,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--ple" => { cli.ple_path = Some(next(i)?); i += 2; }
             "--spec-k" => { cli.spec_k = next(i)?.parse().map_err(|_| "bad --spec-k")?; i += 2; }
             "--runs" => { cli.runs = next(i)?.parse().map_err(|_| "bad --runs")?; i += 2; }
+            "--backend" => { cli.backend = next(i)?; i += 2; }
             "--cpu-only" => { cli.cpu_only = true; i += 1; }
             "--think" => { cli.think = Some(true); i += 1; }
             "--no-think" => { cli.think = Some(false); i += 1; }
@@ -250,7 +262,7 @@ fn parse_args() -> Result<CliArgs, String> {
     }
     // Speculative decoding (MTP / DFlash2 / N-Gram) verifies greedy argmax drafts on GPU (16 B D2H vs 4 MB logits!).
     // In `chat` mode, default to fast greedy sampling when `--spec` is active unless user explicitly passed `--temp`.
-    if is_chat_cmd && cli.spec != "none" && !temp_explicit {
+    if is_chat_cmd && !matches!(cli.spec.as_str(), "" | "none") && !temp_explicit {
         cli.temp = 0.0;
         if !rep_explicit {
             cli.repeat_penalty = 1.0;
@@ -356,6 +368,57 @@ fn cmd_tokenize(cli: &CliArgs) -> Result<(), String> {
     Ok(())
 }
 
+enum Backend {
+    Cuda(Arc<CudaContext>, Arc<GpuKernels>),
+    Host(Box<dyn Engine>),
+}
+
+fn open_cuda() -> Result<Backend, String> {
+    if cfg!(no_cuda) {
+        return Err("this build has no CUDA kernels (build it where nvcc is installed)".into());
+    }
+    let cuda = Arc::new(CudaContext::new(0)?);
+    let kernels = Arc::new(GpuKernels::load(&cuda)?);
+    Ok(Backend::Cuda(cuda, kernels))
+}
+
+/// Metal when it is allowed and covers the model, otherwise the CPU.
+fn load_host(cli: &CliArgs, path: &str) -> Result<Box<dyn Engine>, String> {
+    let model = HostModel::open(path, cli.ctx)?;
+    #[cfg(target_os = "macos")]
+    if !cli.cpu_only && cli.backend != "cpu" {
+        let opts = LoadOptions { max_ctx: cli.ctx, ram_cache_mb: cli.ram_mb, ..Default::default() };
+        match metal::MetalModel::load(model, &opts) {
+            Ok(m) => return Ok(Box::new(m)),
+            Err(e) if cli.backend == "metal" => return Err(format!("Metal: {e}")),
+            Err(e) => eprintln!("[metal] {e}; using the CPU"),
+        }
+        return Ok(Box::new(CpuModel::load(HostModel::open(path, cli.ctx)?, cli.threads)?));
+    }
+    Ok(Box::new(CpuModel::load(model, cli.threads)?))
+}
+
+fn pick_backend(cli: &CliArgs) -> Result<Backend, String> {
+    let host = |cli| load_host(cli, &cli.model).map(Backend::Host);
+    match cli.backend.as_str() {
+        "cuda" => open_cuda(),
+        "metal" if !cfg!(target_os = "macos") => Err("--backend metal needs a Mac".into()),
+        "metal" | "cpu" => host(cli),
+        "auto" if cfg!(target_os = "macos") => host(cli),
+        "auto" => {
+            // Architectures only the CUDA code knows keep its tiered CPU path under --cpu-only.
+            if cli.cpu_only && HostModel::supports(&GgufFile::open(&cli.model)?) {
+                return host(cli);
+            }
+            open_cuda().or_else(|e| {
+                eprintln!("[cuda] {e}; using the CPU");
+                host(cli)
+            })
+        }
+        other => Err(format!("Unknown --backend: {other} (expected auto|cuda|metal|cpu)")),
+    }
+}
+
 fn run_main() -> Result<(), String> {
     let cli = parse_args()?;
     if cli.cmd == "info" {
@@ -365,11 +428,9 @@ fn run_main() -> Result<(), String> {
         return cmd_tokenize(&cli);
     }
 
-    let cuda = Arc::new(CudaContext::new(0)?);
-    let kernels = Arc::new(GpuKernels::load(&cuda)?);
-
     let spec_mode = match cli.spec.as_str() {
-        "none" => SpecMode::None,
+        "" | "none" => SpecMode::None,
+        "auto" => SpecMode::Auto,
         "ngram" => SpecMode::Ngram { n: 3, k: cli.spec_k },
         "mtp" => SpecMode::Mtp { k: cli.spec_k },
         "dflash2" => {
@@ -384,7 +445,7 @@ fn run_main() -> Result<(), String> {
             }
             SpecMode::Draft { k: cli.spec_k }
         }
-        other => return Err(format!("Unknown --spec mode: {other} (expected none|ngram|draft|mtp|dflash2)")),
+        other => return Err(format!("Unknown --spec mode: {other} (expected auto|none|ngram|draft|mtp|dflash2)")),
     };
 
     // Detect mmproj/vision projectors and dedicated architectures (`deepseek2`, `qwen35`, `qwen4exp`) early!
@@ -402,6 +463,22 @@ fn run_main() -> Result<(), String> {
             ));
         }
         arch_str
+    };
+
+    let (cuda, kernels) = match pick_backend(&cli)? {
+        Backend::Cuda(cuda, kernels) => (cuda, kernels),
+        Backend::Host(model) => {
+            if matches!(spec_mode, SpecMode::Mtp { .. } | SpecMode::DFlash2 { .. }) {
+                return Err(format!("--spec {} needs the CUDA backend", cli.spec));
+            }
+            let draft = match &cli.draft_model {
+                Some(path) => Some(load_host(&cli, path)?),
+                None => None,
+            };
+            // Greedy output is the same with or without drafts, so the tuned mode is the default.
+            let mode = if cli.spec.is_empty() && cli.temp <= 0.0 { SpecMode::Auto } else { spec_mode };
+            return run_engine(&cli, model, draft, mode);
+        }
     };
 
     // Detect DeepSeek-V2 / V3 / R1 / Moonlight (`deepseek2`) MLA + MoE architecture early!
@@ -537,7 +614,7 @@ fn run_main() -> Result<(), String> {
                 let mut has_turn = false;
                 let mut last_stats: Option<RunStats> = None;
                 let stdin = io::stdin();
-                eprintln!("\n=== ferrous-llm DeepSeek MLA Interactive Chat (live streaming) ===");
+                eprintln!("\n=== brutal-llm DeepSeek MLA Interactive Chat (live streaming) ===");
                 eprintln!("Commands: /stats | /clear | /exit\n");
                 loop {
                     print!("You> ");
@@ -773,7 +850,7 @@ fn run_main() -> Result<(), String> {
                 let mut think_opt = cli.think;
                 let mut last_stats: Option<RunStats> = None;
                 let stdin = io::stdin();
-                eprintln!("\n=== ferrous-llm Qwen3.5/3.8 Interactive Chat (live streaming) ===");
+                eprintln!("\n=== brutal-llm Qwen3.5/3.8 Interactive Chat (live streaming) ===");
                 eprintln!("Commands: /think (toggle reasoning) | /stats | /clear | /exit\n");
                 loop {
                     print!("You> ");
@@ -1048,7 +1125,7 @@ fn run_main() -> Result<(), String> {
                 let mut think_opt = cli.think;
                 let mut last_stats: Option<RunStats> = None;
                 let stdin = io::stdin();
-                eprintln!("\n=== ferrous-llm Qwen4 Interactive Chat (live streaming) ===");
+                eprintln!("\n=== brutal-llm Qwen4 Interactive Chat (live streaming) ===");
                 eprintln!("Commands: /think (toggle reasoning) | /stats (full breakdown) | /clear (reset KV) | /exit (quit)\n");
                 loop {
                     print!("You> ");
@@ -1139,7 +1216,7 @@ fn run_main() -> Result<(), String> {
     }
 
     // Load draft model FIRST if requested so target's VRAM expert cache cleanly budgets remaining VRAM!
-    let mut draft_model = if let Some(ref dp) = cli.draft_model {
+    let draft_model: Option<Box<dyn Engine>> = if let Some(ref dp) = cli.draft_model {
         let d_opts = LoadOptions {
             max_ctx: cli.ctx,
             vram_budget_mb: 0,
@@ -1151,7 +1228,7 @@ fn run_main() -> Result<(), String> {
             preload: false,
         };
         eprintln!("[spec] Loading draft model: {dp}");
-        Some(LlmModel::load(dp, Arc::clone(&cuda), Arc::clone(&kernels), &d_opts)?)
+        Some(Box::new(LlmModel::load(dp, Arc::clone(&cuda), Arc::clone(&kernels), &d_opts)?))
     } else {
         None
     };
@@ -1166,17 +1243,28 @@ fn run_main() -> Result<(), String> {
         force_cpu_only: cli.cpu_only,
         preload: cli.preload,
     };
-    let mut model = LlmModel::load(&cli.model, Arc::clone(&cuda), Arc::clone(&kernels), &t_opts)?;
+    let model = LlmModel::load(&cli.model, Arc::clone(&cuda), Arc::clone(&kernels), &t_opts)?;
 
+    run_engine(&cli, Box::new(model), draft_model, spec_mode)
+}
+
+/// Every command, on any backend.
+fn run_engine(
+    cli: &CliArgs,
+    mut model: Box<dyn Engine>,
+    mut draft_model: Option<Box<dyn Engine>>,
+    spec_mode: SpecMode,
+) -> Result<(), String> {
+    let mut spec = Speculator::new(spec_mode, draft_model.is_some());
     let prompt_tokens = if let Some(ref csv) = cli.tokens_csv {
         parse_tokens_csv(csv)?
     } else {
         let formatted = if cli.chat {
-            model.tokenizer.format_chat_ex(&cli.prompt, cli.system.as_deref(), cli.think)
+            model.tokenizer().format_chat_ex(&cli.prompt, cli.system.as_deref(), cli.think)
         } else {
             cli.prompt.clone()
         };
-        model.tokenizer.encode(&formatted, if cli.no_bos { Some(false) } else { None })
+        model.tokenizer().encode(&formatted, if cli.no_bos { Some(false) } else { None })
     };
 
     let sampler_cfg = SamplerConfig {
@@ -1195,15 +1283,15 @@ fn run_main() -> Result<(), String> {
             }
             model.reset_cache()?;
             let mut stats = RunStats::default();
-            let max_b = model.scratch.max_batch;
+            let max_b = model.max_batch();
             let mut idx = 0usize;
             while idx < prompt_tokens.len() {
                 let end = (idx + max_b).min(prompt_tokens.len());
                 let _ = model.forward_tokens(&prompt_tokens[idx..end], false, false, &mut stats)?;
                 idx = end;
             }
-            let logits: Vec<f32> = model.logits_row(0).to_vec();
-            print_top_logits(&logits, &model.tokenizer, 10);
+            let logits: Vec<f32> = model.logits_row_mut(0).to_vec();
+            print_top_logits(&logits, model.tokenizer(), 10);
             Ok(())
         }
         "chat" => {
@@ -1214,7 +1302,7 @@ fn run_main() -> Result<(), String> {
             let mut think_opt = cli.think;
             let stdin = io::stdin();
 
-            eprintln!("\n=== ferrous-llm Interactive Chat (live token streaming) ===");
+            eprintln!("\n=== brutal-llm Interactive Chat (live token streaming) ===");
             eprintln!("Commands: /clear (reset) | /think (toggle thinking) | /stats (full breakdown) | /exit (quit)\n");
 
             loop {
@@ -1242,8 +1330,8 @@ fn run_main() -> Result<(), String> {
                         continue;
                     }
                     "/think" => {
-                        let default_on = model.tokenizer.has_think_template
-                            || matches!(model.tokenizer.arch.as_str(), "lfm2moe" | "lfm2");
+                        let default_on = model.tokenizer().has_think_template
+                            || matches!(model.tokenizer().arch.as_str(), "lfm2moe" | "lfm2");
                         let cur = think_opt.unwrap_or(default_on);
                         think_opt = Some(!cur);
                         eprintln!("[chat] Thinking mode: {}", if !cur { "ON" } else { "OFF" });
@@ -1262,50 +1350,50 @@ fn run_main() -> Result<(), String> {
 
                 // Auto-reset KV cache if nearing context limit (preserving hot VRAM/RAM experts!)
                 let mut reset_kv = !has_turn;
-                if has_turn && model.kv.pos + 64 >= model.kv.max_seq {
-                    eprintln!("[chat] Context limit reached ({} tok) — resetting conversation KV (experts stay warm!).", model.kv.max_seq);
+                if has_turn && model.pos() + 64 >= model.max_seq() {
+                    eprintln!("[chat] Context limit reached ({} tok) — resetting conversation KV (experts stay warm!).", model.max_seq());
                     reset_kv = true;
                 }
 
                 let turn_text = if reset_kv {
-                    model.tokenizer.format_chat_ex(user_msg, cli.system.as_deref(), think_opt)
+                    model.tokenizer().format_chat_ex(user_msg, cli.system.as_deref(), think_opt)
                 } else {
-                    model.tokenizer.format_chat_followup_ex(user_msg, think_opt)
+                    model.tokenizer().format_chat_followup_ex(user_msg, think_opt)
                 };
-                let mut turn_tokens = model.tokenizer.encode(&turn_text, if reset_kv { None } else { Some(false) });
+                let mut turn_tokens = model.tokenizer().encode(&turn_text, if reset_kv { None } else { Some(false) });
                 // If previous turn hit max_tokens without emitting stop, feed its final un-cached token first
                 // (popping it from `history` so `generate_incremental` does not duplicate it!).
                 if !reset_kv {
                     if let Some(&last_h) = history.last() {
-                        if !model.tokenizer.is_stop(last_h) && model.kv.pos < history.len() {
+                        if !model.tokenizer().is_stop(last_h) && model.pos() < history.len() {
                             history.pop();
                             turn_tokens.insert(0, last_h);
-                        } else if model.tokenizer.is_stop(last_h) && turn_tokens.first() == Some(&last_h) {
+                        } else if model.tokenizer().is_stop(last_h) && turn_tokens.first() == Some(&last_h) {
                             history.pop();
                         }
                     }
                 }
-                if !reset_kv && model.kv.pos + turn_tokens.len() + 16 >= model.kv.max_seq {
+                if !reset_kv && model.pos() + turn_tokens.len() + 16 >= model.max_seq() {
                     reset_kv = true;
-                    let fresh_text = model.tokenizer.format_chat_ex(user_msg, cli.system.as_deref(), think_opt);
-                    turn_tokens = model.tokenizer.encode(&fresh_text, None);
+                    let fresh_text = model.tokenizer().format_chat_ex(user_msg, cli.system.as_deref(), think_opt);
+                    turn_tokens = model.tokenizer().encode(&fresh_text, None);
                 }
 
-                let avail_gen = model.kv.max_seq.saturating_sub((if reset_kv { 0 } else { model.kv.pos }) + turn_tokens.len() + 2);
+                let avail_gen = model.max_seq().saturating_sub((if reset_kv { 0 } else { model.pos() }) + turn_tokens.len() + 2);
                 let max_gen = cli.max_tokens.min(avail_gen.max(1));
 
                 print!("\nAI> ");
                 let _ = io::stdout().flush();
                 let mut printer = StreamPrinter::new();
                 let (gen_toks, stats) = generate_incremental(
-                    &mut model,
-                    draft_model.as_mut(),
+                    &mut *model,
+                    draft_model.as_mut().map(|d| &mut **d as &mut dyn Engine),
                     &turn_tokens,
                     &mut history,
                     reset_kv,
                     max_gen,
                     &mut sampler,
-                    spec_mode,
+                    &mut spec,
                     |tok, tkr| printer.push_token(tok, tkr),
                 )?;
                 printer.finish();
@@ -1321,8 +1409,8 @@ fn run_main() -> Result<(), String> {
                         stats.vram_hit_rate(),
                         100.0 * stats.tier1_ram_hits as f64 / tot_exp as f64,
                         100.0 * stats.tier2_nvme_misses as f64 / tot_exp as f64,
-                        model.kv.pos,
-                        model.kv.max_seq,
+                        model.pos(),
+                        model.max_seq(),
                     );
                 } else {
                     eprintln!(
@@ -1330,8 +1418,8 @@ fn run_main() -> Result<(), String> {
                         stats.decode_tps(),
                         gen_toks.len(),
                         stats.ttft_ms,
-                        model.kv.pos,
-                        model.kv.max_seq,
+                        model.pos(),
+                        model.max_seq(),
                     );
                 }
                 last_stats = Some(stats);
@@ -1342,12 +1430,12 @@ fn run_main() -> Result<(), String> {
             let mut sampler = Sampler::new(sampler_cfg);
             let mut printer = StreamPrinter::new();
             let (_gen_toks, stats) = generate(
-                &mut model,
-                draft_model.as_mut(),
+                &mut *model,
+                draft_model.as_mut().map(|d| &mut **d as &mut dyn Engine),
                 &prompt_tokens,
                 cli.max_tokens,
                 &mut sampler,
-                spec_mode,
+                &mut spec,
                 |tok, tkr| printer.push_token(tok, tkr),
             )?;
             printer.finish();
@@ -1357,15 +1445,15 @@ fn run_main() -> Result<(), String> {
         "profile" => {
             let mut sampler = Sampler::new(sampler_cfg);
             let (gen_toks, stats) = generate(
-                &mut model,
-                draft_model.as_mut(),
+                &mut *model,
+                draft_model.as_mut().map(|d| &mut **d as &mut dyn Engine),
                 &prompt_tokens,
                 cli.max_tokens,
                 &mut sampler,
-                spec_mode,
+                &mut spec,
                 |_, _| {},
             )?;
-            println!("{}", model.tokenizer.decode(&gen_toks));
+            println!("{}", model.tokenizer().decode(&gen_toks));
             stats.print_summary(true);
             Ok(())
         }
@@ -1379,22 +1467,22 @@ fn run_main() -> Result<(), String> {
                 let mut peak_ram = 0usize;
                 for (idx, p) in prompts.iter().enumerate() {
                     let formatted = if cli.chat {
-                        model.tokenizer.format_chat_ex(p, cli.system.as_deref(), cli.think)
+                        model.tokenizer().format_chat_ex(p, cli.system.as_deref(), cli.think)
                     } else {
                         p.clone()
                     };
-                    let toks_in = model.tokenizer.encode(&formatted, if cli.no_bos { Some(false) } else { None });
+                    let toks_in = model.tokenizer().encode(&formatted, if cli.no_bos { Some(false) } else { None });
                     let mut sampler = Sampler::new(sampler_cfg.clone());
                     let (toks_out, stats) = generate(
-                        &mut model,
-                        draft_model.as_mut(),
+                        &mut *model,
+                        draft_model.as_mut().map(|d| &mut **d as &mut dyn Engine),
                         &toks_in,
                         cli.max_tokens,
                         &mut sampler,
-                        spec_mode,
+                        &mut spec,
                         |_, _| {},
                     )?;
-                    let dec = model.tokenizer.decode(&toks_out);
+                    let dec = model.tokenizer().decode(&toks_out);
                     sum_tps += stats.decode_tps();
                     sum_steady += stats.steady_tps();
                     sum_ttft += stats.ttft_ms;
@@ -1429,40 +1517,40 @@ fn run_main() -> Result<(), String> {
                 for (t_idx, msg) in turns.iter().enumerate() {
                     let mut reset_kv = t_idx == 0;
                     let mut formatted = if reset_kv {
-                        model.tokenizer.format_chat_ex(msg, cli.system.as_deref(), cli.think)
+                        model.tokenizer().format_chat_ex(msg, cli.system.as_deref(), cli.think)
                     } else {
-                        model.tokenizer.format_chat_followup_ex(msg, cli.think)
+                        model.tokenizer().format_chat_followup_ex(msg, cli.think)
                     };
-                    let mut toks_in = model.tokenizer.encode(&formatted, if reset_kv && !cli.no_bos { None } else { Some(false) });
+                    let mut toks_in = model.tokenizer().encode(&formatted, if reset_kv && !cli.no_bos { None } else { Some(false) });
                     if !reset_kv {
                         if let Some(&last_h) = history.last() {
-                            if !model.tokenizer.is_stop(last_h) && model.kv.pos < history.len() {
+                            if !model.tokenizer().is_stop(last_h) && model.pos() < history.len() {
                                 history.pop();
                                 toks_in.insert(0, last_h);
-                            } else if model.tokenizer.is_stop(last_h) && toks_in.first() == Some(&last_h) {
+                            } else if model.tokenizer().is_stop(last_h) && toks_in.first() == Some(&last_h) {
                                 history.pop();
                             }
                         }
                     }
-                    if !reset_kv && model.kv.pos + toks_in.len() + 16 >= model.kv.max_seq {
+                    if !reset_kv && model.pos() + toks_in.len() + 16 >= model.max_seq() {
                         reset_kv = true;
-                        formatted = model.tokenizer.format_chat_ex(msg, cli.system.as_deref(), cli.think);
-                        toks_in = model.tokenizer.encode(&formatted, if !cli.no_bos { None } else { Some(false) });
+                        formatted = model.tokenizer().format_chat_ex(msg, cli.system.as_deref(), cli.think);
+                        toks_in = model.tokenizer().encode(&formatted, if !cli.no_bos { None } else { Some(false) });
                     }
-                    let avail_gen = model.kv.max_seq.saturating_sub((if reset_kv { 0 } else { model.kv.pos }) + toks_in.len() + 2);
+                    let avail_gen = model.max_seq().saturating_sub((if reset_kv { 0 } else { model.pos() }) + toks_in.len() + 2);
                     let max_gen = cli.max_tokens.min(avail_gen.max(1));
                     let (toks_out, stats) = generate_incremental(
-                        &mut model,
-                        draft_model.as_mut(),
+                        &mut *model,
+                        draft_model.as_mut().map(|d| &mut **d as &mut dyn Engine),
                         &toks_in,
                         &mut history,
                         reset_kv,
                         max_gen,
                         &mut sampler,
-                        spec_mode,
+                        &mut spec,
                         |_, _| {},
                     )?;
-                    let dec = model.tokenizer.decode(&toks_out);
+                    let dec = model.tokenizer().decode(&toks_out);
                     sum_tps += stats.decode_tps();
                     sum_steady += stats.steady_tps();
                     sum_ttft += stats.ttft_ms;
@@ -1470,7 +1558,7 @@ fn run_main() -> Result<(), String> {
                     peak_ram = peak_ram.max(stats.peak_ram_bytes);
                     eprintln!(
                         "[turn {}/{}] in={} out={} ctx={}/{} | TTFT={:.1}ms ({:.1} T/s) | dec={:.2} T/s (steady={:.2}) | VRAM={:.1}% RAM={:.1}% NVMe={:.1}% | peakV={:.0}MiB peakR={:.0}MiB",
-                        t_idx + 1, turns.len(), stats.prompt_tokens, toks_out.len(), model.kv.pos, model.kv.max_seq,
+                        t_idx + 1, turns.len(), stats.prompt_tokens, toks_out.len(), model.pos(), model.max_seq(),
                         stats.ttft_ms, stats.prompt_tps(), stats.decode_tps(), stats.steady_tps(),
                         stats.vram_hit_rate(), stats.ram_hit_rate(), stats.nvme_miss_rate(),
                         stats.peak_vram_bytes as f64 / 1048576.0, stats.peak_ram_bytes as f64 / 1048576.0,
@@ -1493,12 +1581,12 @@ fn run_main() -> Result<(), String> {
             for r in 0..runs {
                 let mut sampler = Sampler::new(sampler_cfg.clone());
                 let (gen_toks, stats) = generate(
-                    &mut model,
-                    draft_model.as_mut(),
+                    &mut *model,
+                    draft_model.as_mut().map(|d| &mut **d as &mut dyn Engine),
                     &prompt_tokens,
                     cli.max_tokens,
                     &mut sampler,
-                    spec_mode,
+                    &mut spec,
                     |_, _| {},
                 )?;
                 let tps = stats.decode_tps();
@@ -1520,7 +1608,7 @@ fn run_main() -> Result<(), String> {
                     stats.nvme_miss_rate(),
                 );
                 if r == runs - 1 {
-                    sample_out = model.tokenizer.decode(&gen_toks);
+                    sample_out = model.tokenizer().decode(&gen_toks);
                 }
                 last_stats = Some(stats);
             }

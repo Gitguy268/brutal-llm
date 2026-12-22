@@ -472,7 +472,7 @@ impl DFlash2Drafter {
             return Ok(());
         }
         let stream = self.cuda.compute_stream;
-        let no_graph = std::env::var("FERROUS_QWEN4_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
+        let no_graph = std::env::var("BRUTAL_QWEN4_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
         if !no_graph && b_cnt <= 8 {
             unsafe { *(self.scratch.h_pos.ptr as *mut i32).add(1) = start_pos as i32; }
             self.cuda.h2d_async(self.scratch.d_pos.ptr + 4, unsafe { self.scratch.h_pos.ptr.add(4) }, 4, stream)?;
@@ -598,7 +598,7 @@ impl DFlash2Drafter {
         }
         let b_cnt = 1 + n_d;
         let stream = self.cuda.compute_stream;
-        let no_graph = std::env::var("FERROUS_QWEN4_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
+        let no_graph = std::env::var("BRUTAL_QWEN4_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
 
         // 1. Upload block token embeddings `[anchor_tok, MASK, ..., MASK]` (+ 4-byte pos0 for CUDA Graph!)
         self.cuda.h2d_async(self.scratch.x.ptr, h_emb_ptr, b_cnt * self.cfg.dim * 4, stream)?;

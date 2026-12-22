@@ -1525,11 +1525,11 @@ impl Qwen4Model {
         if next_l >= self.cfg.n_layers || !self.shadow_prefetch_en {
             return Ok(());
         }
-        let pf_k_env: Option<usize> = std::env::var("FERROUS_QWEN4_PFK")
+        let pf_k_env: Option<usize> = std::env::var("BRUTAL_QWEN4_PFK")
             .ok()
             .and_then(|s| s.parse().ok());
         // On B > 1 speculative verify steps, cold misses already saturate QD=30 NVMe; default to 0 wasted
-        // shadow prefetches unless explicitly requested via FERROUS_QWEN4_PFK!
+        // shadow prefetches unless explicitly requested via BRUTAL_QWEN4_PFK!
         let pf_k = match pf_k_env {
             Some(v) => v.min(6),
             None => if b_cnt > 1 { 0 } else { 2 },
@@ -2418,7 +2418,7 @@ impl Qwen4Model {
         let dim = self.cfg.dim;
         let hc = self.cfg.hc_mult;
         let b_i32 = b_cnt as i32;
-        let no_graph = std::env::var("FERROUS_QWEN4_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
+        let no_graph = std::env::var("BRUTAL_QWEN4_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
         // Only capture 40 new CUDA Graphs if this batch size is already cached or reusable (avoid 150ms one-shot tail capture!)
         let use_graphs = !no_graph && is_decode && b_cnt <= 8;
 
@@ -2618,7 +2618,7 @@ impl Qwen4Model {
             return Ok(());
         }
         let stream = self.cuda.compute_stream;
-        let no_graph = std::env::var("FERROUS_QWEN4_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
+        let no_graph = std::env::var("BRUTAL_QWEN4_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
         if !no_graph && n_keep <= 8 {
             if !self.commit_graphs.contains_key(&n_keep) {
                 self.cuda.sync_stream(stream)?;
@@ -2796,7 +2796,7 @@ impl Qwen4Model {
         let top_k = self.cfg.n_experts_used;
         let b_i32 = b_cnt as i32;
         let stream = self.cuda.compute_stream;
-        let no_graph = std::env::var("FERROUS_QWEN4_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
+        let no_graph = std::env::var("BRUTAL_QWEN4_NO_GRAPH").map(|v| v == "1").unwrap_or(false);
         let use_graphs = !no_graph && is_decode && b_cnt <= 8
             && (h_in_ptr == self.scratch.res_hc.ptr || h_in_ptr == self.scratch.mtp_res_hc.ptr);
 
@@ -3180,7 +3180,7 @@ impl Qwen4Model {
                         blk_toks.push(cur_tok);
                         blk_toks.resize(1 + k_fixed, mask_id);
                         self.fetch_tok_embeds(&blk_toks)?;
-                        let p_min: f32 = std::env::var("FERROUS_DFLASH_PMIN")
+                        let p_min: f32 = std::env::var("BRUTAL_DFLASH_PMIN")
                             .ok()
                             .and_then(|s| s.parse().ok())
                             .unwrap_or(0.55);
@@ -3211,7 +3211,7 @@ impl Qwen4Model {
                         // Step 0: (cur_tok, pending_h) at pos0 -> predicts draft_0 & outputs mtp_res_hc[0]
                         let mut tok_in = cur_tok;
                         self.cuda.d2d_async(self.scratch.res_hc.ptr, self.scratch.pending_h.ptr, hc_dim_bytes, stream)?;
-                        let p_min_env: Option<f32> = std::env::var("FERROUS_MTP_PMIN").ok().and_then(|s| s.parse().ok());
+                        let p_min_env: Option<f32> = std::env::var("BRUTAL_MTP_PMIN").ok().and_then(|s| s.parse().ok());
                         for step in 0..k_eff {
                             let h_ptr = if step == 0 { self.scratch.res_hc.ptr } else { self.scratch.mtp_res_hc.ptr };
                             if let Some((dtok, prob)) = self.forward_mtp_tokens(&[tok_in], h_ptr, pos0 + step, true, &mut stats, true)? {

@@ -3,22 +3,22 @@ use std::ffi::c_void;
 use crate::cuda::{CuDevicePtr, CuFunction, CuModule, CuStream, CudaContext};
 use crate::quant::GgmlType;
 
-#[cfg(not(ferrous_no_cuda))]
+#[cfg(not(no_cuda))]
 const PTX_QUANT_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quant_gemv.ptx"));
-#[cfg(not(ferrous_no_cuda))]
+#[cfg(not(no_cuda))]
 const PTX_OPS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ops.ptx"));
-#[cfg(not(ferrous_no_cuda))]
+#[cfg(not(no_cuda))]
 const PTX_ATTENTION: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attention.ptx"));
-#[cfg(not(ferrous_no_cuda))]
+#[cfg(not(no_cuda))]
 const PTX_QWEN4: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4.ptx"));
 
-#[cfg(ferrous_no_cuda)]
+#[cfg(no_cuda)]
 const PTX_QUANT_GEMV: &[u8] = &[];
-#[cfg(ferrous_no_cuda)]
+#[cfg(no_cuda)]
 const PTX_OPS: &[u8] = &[];
-#[cfg(ferrous_no_cuda)]
+#[cfg(no_cuda)]
 const PTX_ATTENTION: &[u8] = &[];
-#[cfg(ferrous_no_cuda)]
+#[cfg(no_cuda)]
 const PTX_QWEN4: &[u8] = &[];
 
 #[repr(C)]

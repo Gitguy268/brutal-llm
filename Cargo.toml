@@ -1,15 +1,14 @@
 [package]
-name = "ferrous-llm"
-version = "0.4.1"
+name = "brutal-llm"
+version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 license = "Apache-2.0"
-repository = "https://github.com/rohitrppatil9188/ferrous-llm"
-description = "From-scratch pure Rust (0 crates) + custom CUDA PTX + AVX-512/AVX2 LLM & sparse MoE inference engine for low-VRAM GPUs"
+repository = "https://github.com/Gitguy268/brutal-llm"
+description = "Local LLM engine in plain Rust: Metal, CUDA and CPU, with mixture-of-experts models streamed from SSD"
 
+# No external crates: std, plus direct calls to the CUDA driver, Metal and the OS.
 [dependencies]
-# Zero ML framework dependencies, zero external crates!
-# Pure Rust std + direct Win32 FFI (kernel32.dll) + direct CUDA Driver API FFI (nvcuda.dll)
-# + custom CUDA PTX (sm_75+ forward-compatible to RTX 20xx/30xx/40xx/50xx) compiled at build time via nvcc.
 
 [profile.release]
 opt-level = 3

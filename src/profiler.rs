@@ -71,7 +71,67 @@ mod os_mem {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+mod os_mem {
+    use std::ffi::{c_char, c_int, c_void};
+
+    /// Head of `struct vm_statistics64` (mach/vm_statistics.h).
+    #[repr(C)]
+    #[derive(Default)]
+    struct VmStat64 {
+        free: u32,
+        active: u32,
+        inactive: u32,
+        wire: u32,
+        events: [u64; 9],
+        purgeable: u32,
+        speculative: u32,
+        compression: [u64; 4],
+        compressor: u32,
+        throttled: u32,
+        file_backed: u32,
+        anonymous: u32,
+        uncompressed: u64,
+    }
+
+    unsafe extern "C" {
+        fn mach_host_self() -> u32;
+        fn host_statistics64(host: u32, flavor: c_int, info: *mut VmStat64, count: *mut u32) -> c_int;
+        fn sysctlbyname(name: *const c_char, old: *mut c_void, len: *mut usize, new: *mut c_void, newlen: usize) -> c_int;
+        fn getrusage(who: c_int, usage: *mut [i64; 18]) -> c_int;
+    }
+
+    fn sysctl_u64(name: &std::ffi::CStr) -> u64 {
+        let mut v = 0u64;
+        let mut len = 8usize;
+        unsafe { sysctlbyname(name.as_ptr(), (&raw mut v).cast(), &mut len, std::ptr::null_mut(), 0) };
+        v
+    }
+
+    /// Peak resident size; macOS reports `ru_maxrss` (the field after two timevals) in bytes.
+    pub fn get_process_ram_bytes() -> (usize, usize) {
+        let mut u = [0i64; 18];
+        unsafe { getrusage(0, &mut u) };
+        (u[4] as usize, u[4] as usize)
+    }
+
+    /// Available = free pages plus what the kernel can drop without swapping.
+    pub fn get_system_ram_bytes() -> (u64, u64) {
+        const HOST_VM_INFO64: c_int = 4;
+        let mut st = VmStat64::default();
+        let mut count = (std::mem::size_of::<VmStat64>() / 4) as u32;
+        let total = sysctl_u64(c"hw.memsize").max(1 << 30);
+        let page = sysctl_u64(c"hw.pagesize").max(4096);
+        let rc = unsafe { host_statistics64(mach_host_self(), HOST_VM_INFO64, &mut st, &mut count) };
+        if rc != 0 {
+            return (total / 2, total);
+        }
+        let avail = (st.free as u64 + st.file_backed as u64 + st.purgeable as u64) * page;
+        (avail.min(total), total)
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 mod os_mem {
     fn parse_proc_kb(contents: &str, key: &str) -> Option<u64> {
         for line in contents.lines() {
@@ -243,7 +303,7 @@ impl RunStats {
         let peak_ram_mb = peak_ram.max(self.peak_ram_bytes) as f64 / (1024.0 * 1024.0);
         let peak_vram_mb = self.peak_vram_bytes as f64 / (1024.0 * 1024.0);
 
-        eprintln!("\n==================== FERROUS-LLM TELEMETRY ====================");
+        eprintln!("\n==================== BRUTAL-LLM TELEMETRY ====================");
         eprintln!(
             "Prompt Eval : {:4} tok in {:7.2} ms  => {:7.2} T/s (TTFT: {:.2} ms)",
             self.prompt_tokens,

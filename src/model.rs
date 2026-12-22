@@ -69,6 +69,170 @@ pub struct ModelConfig {
     pub kv_heads_per_layer: Vec<usize>,
 }
 
+impl ModelConfig {
+    /// Shared by every backend: reads the hyperparameters and checks them.
+    pub fn from_gguf(gguf: &GgufFile, max_ctx: usize) -> Result<Self, String> {
+        let arch_str = gguf.arch();
+        let arch = match arch_str {
+            "llama" => ModelArch::Llama,
+            "qwen2" => ModelArch::Qwen2,
+            "qwen3" => ModelArch::Qwen3,
+            "qwen3moe" => ModelArch::Qwen3Moe,
+            "lfm2moe" | "lfm2" => ModelArch::Lfm2Moe,
+            "gpt-oss" => ModelArch::GptOss,
+            "gemma2" => ModelArch::Gemma2,
+            "gemma3" => ModelArch::Gemma3,
+            "phi3" => ModelArch::Phi3,
+            other => {
+                return Err(format!(
+                    "Unsupported GGUF architecture '{}'. Supported architectures in brutal-llm: \
+                     llama, qwen2, qwen3, qwen3moe, qwen35, qwen4exp, lfm2, lfm2moe, gpt-oss, gemma2, gemma3, phi3, deepseek2.",
+                    other
+                ));
+            }
+        };
+
+        let pfx = arch_str;
+        let n_layers = gguf.get_u32(&format!("{pfx}.block_count")).ok_or("missing block_count")? as usize;
+        let dim = gguf.get_u32(&format!("{pfx}.embedding_length")).ok_or("missing embedding_length")? as usize;
+        let ffn_dim = gguf.get_u32(&format!("{pfx}.feed_forward_length")).unwrap_or(dim as u32 * 4) as usize;
+        let expert_ffn_dim = gguf.get_u32(&format!("{pfx}.expert_feed_forward_length")).unwrap_or(ffn_dim as u32) as usize;
+        let n_heads = gguf.get_u32(&format!("{pfx}.attention.head_count")).ok_or("missing head_count")? as usize;
+        if n_layers == 0 || dim == 0 || n_heads == 0 {
+            return Err(format!("Invalid GGUF dimensions: n_layers={n_layers}, dim={dim}, n_heads={n_heads}"));
+        }
+
+        let kv_heads_per_layer: Vec<usize> = match gguf.metadata.get(&format!("{pfx}.attention.head_count_kv")) {
+            Some(GgufValue::ArrU32(arr)) => arr.iter().map(|&x| x as usize).collect(),
+            Some(GgufValue::ArrI32(arr)) => arr.iter().map(|&x| x.max(0) as usize).collect(),
+            Some(v) => vec![v.as_u32().unwrap_or(n_heads as u32) as usize; n_layers],
+            None => vec![n_heads; n_layers],
+        };
+        if kv_heads_per_layer.len() < n_layers {
+            return Err(format!(
+                "Invalid GGUF: {pfx}.attention.head_count_kv len ({}) < block_count ({n_layers})",
+                kv_heads_per_layer.len()
+            ));
+        }
+        let n_kv_heads = kv_heads_per_layer.iter().copied().max().unwrap_or(n_heads).max(1);
+        let head_dim = gguf
+            .get_u32(&format!("{pfx}.attention.key_length"))
+            .map(|v| v as usize)
+            .unwrap_or(dim / n_heads);
+        if head_dim == 0 || head_dim > 256 {
+            return Err(format!("Unsupported GGUF attention head_dim={head_dim} (supported: 1..=256)"));
+        }
+        let rope_dim = gguf
+            .get_u32(&format!("{pfx}.rope.dimension_count"))
+            .map(|v| v as usize)
+            .unwrap_or(head_dim)
+            .min(head_dim);
+        let tok_emb_info = gguf.tensor("token_embd.weight")?;
+        if tok_emb_info.dims.len() < 2 {
+            return Err(format!("Corrupted GGUF: token_embd.weight must be 2D (got {}D)", tok_emb_info.dims.len()));
+        }
+        let vocab_size = tok_emb_info.dims[1] as usize;
+        let model_ctx = gguf.get_u32(&format!("{pfx}.context_length")).unwrap_or(4096) as usize;
+        let max_seq_len = max_ctx.min(model_ctx).max(256);
+        let rms_eps = gguf
+            .get_f32(&format!("{pfx}.attention.layer_norm_rms_epsilon"))
+            .unwrap_or(1e-5);
+        let rope_base = gguf.get_f32(&format!("{pfx}.rope.freq_base")).unwrap_or(10000.0);
+        let rope_base_swa = match arch {
+            ModelArch::Gemma3 => gguf.get_f32(&format!("{pfx}.rope.freq_base_swa")).unwrap_or(10000.0),
+            ModelArch::Gemma2 => gguf.get_f32(&format!("{pfx}.rope.freq_base_swa")).unwrap_or(rope_base),
+            _ => gguf.get_f32(&format!("{pfx}.rope.freq_base_swa")).unwrap_or(rope_base),
+        };
+        let rope_factor = gguf.get_f32(&format!("{pfx}.rope.scaling.factor")).unwrap_or(1.0);
+        let rope_freq_scale = if rope_factor > 1.0 { 1.0 / rope_factor } else { 1.0 };
+        let is_yarn = gguf.get_str(&format!("{pfx}.rope.scaling.type")) == Some("yarn");
+        let yarn_ext_factor = if is_yarn { 1.0 } else { 0.0 };
+        let rope_attn_factor = gguf.get_f32(&format!("{pfx}.rope.scaling.attn_factor")).unwrap_or(1.0);
+        let yarn_attn_factor = if is_yarn {
+            rope_attn_factor * (0.1 * rope_factor.ln() + 1.0)
+        } else {
+            rope_attn_factor
+        };
+        let yarn_beta_fast = gguf.get_f32(&format!("{pfx}.rope.scaling.yarn_beta_fast")).unwrap_or(32.0);
+        let yarn_beta_slow = gguf.get_f32(&format!("{pfx}.rope.scaling.yarn_beta_slow")).unwrap_or(1.0);
+        let rope_orig_ctx = gguf
+            .get_u32(&format!("{pfx}.rope.scaling.original_context_length"))
+            .unwrap_or(4096) as usize;
+        let rope_mode = match arch {
+            ModelArch::Llama => 1,
+            _ => 0, // NeoX split-half for Qwen2, Qwen3, Qwen3MoE, LFM2MoE, gpt-oss, Gemma2, Gemma3, Phi3
+        };
+        let attn_scale = match arch {
+            ModelArch::Gemma2 if n_layers == 46 => 1.0 / ((dim / n_heads) as f32).sqrt(),
+            ModelArch::Gemma3 if n_layers == 62 => 1.0 / ((dim / n_heads) as f32).sqrt(),
+            _ => 1.0 / (head_dim as f32).sqrt(),
+        };
+        let attn_logit_softcap = if arch == ModelArch::Gemma2 {
+            gguf.get_f32(&format!("{pfx}.attn_logit_softcapping")).unwrap_or(50.0)
+        } else {
+            0.0
+        };
+        let final_logit_softcap = match arch {
+            ModelArch::Gemma2 => gguf.get_f32(&format!("{pfx}.final_logit_softcapping")).unwrap_or(30.0),
+            ModelArch::Gemma3 => gguf.get_f32(&format!("{pfx}.final_logit_softcapping")).unwrap_or(0.0),
+            _ => 0.0,
+        };
+        let embed_scale = match arch {
+            ModelArch::Gemma2 | ModelArch::Gemma3 => (dim as f32).sqrt(),
+            _ => 1.0,
+        };
+        let is_geglu = matches!(arch, ModelArch::Gemma2 | ModelArch::Gemma3);
+        let has_post_norms = matches!(arch, ModelArch::Gemma2 | ModelArch::Gemma3);
+        let n_experts = gguf.get_u32(&format!("{pfx}.expert_count")).unwrap_or(0) as usize;
+        let n_experts_used = gguf.get_u32(&format!("{pfx}.expert_used_count")).unwrap_or(0) as usize;
+        let leading_dense_blocks = gguf.get_u32(&format!("{pfx}.leading_dense_block_count")).unwrap_or(0) as usize;
+        let expert_gating_func = gguf.get_u32(&format!("{pfx}.expert_gating_func")).unwrap_or(1);
+        let sliding_window = match arch {
+            ModelArch::Phi3 => 0, // Matches llama.cpp phi3.cpp (Phi SWA disabled)
+            ModelArch::Gemma2 => gguf.get_u32(&format!("{pfx}.attention.sliding_window")).unwrap_or(4096) as usize,
+            _ => gguf.get_u32(&format!("{pfx}.attention.sliding_window")).unwrap_or(0) as usize,
+        };
+        let shortconv_l_cache = gguf.get_u32(&format!("{pfx}.shortconv.l_cache")).unwrap_or(3) as usize;
+
+        Ok(ModelConfig {
+            arch,
+            n_layers,
+            dim,
+            ffn_dim,
+            expert_ffn_dim,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            rope_dim,
+            vocab_size,
+            max_seq_len,
+            rms_eps,
+            rope_base,
+            rope_base_swa,
+            rope_freq_scale,
+            yarn_ext_factor,
+            yarn_attn_factor,
+            yarn_beta_fast,
+            yarn_beta_slow,
+            rope_orig_ctx,
+            rope_mode,
+            attn_scale,
+            attn_logit_softcap,
+            final_logit_softcap,
+            embed_scale,
+            is_geglu,
+            has_post_norms,
+            n_experts,
+            n_experts_used,
+            leading_dense_blocks,
+            expert_gating_func,
+            sliding_window,
+            shortconv_l_cache,
+            kv_heads_per_layer,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LoadOptions {
     pub max_ctx: usize,
@@ -585,164 +749,10 @@ impl LlmModel {
                 gguf.get_str("general.type").unwrap_or("unknown")
             ));
         }
-        let arch = match arch_str {
-            "llama" => ModelArch::Llama,
-            "qwen2" => ModelArch::Qwen2,
-            "qwen3" => ModelArch::Qwen3,
-            "qwen3moe" => ModelArch::Qwen3Moe,
-            "lfm2moe" | "lfm2" => ModelArch::Lfm2Moe,
-            "gpt-oss" => ModelArch::GptOss,
-            "gemma2" => ModelArch::Gemma2,
-            "gemma3" => ModelArch::Gemma3,
-            "phi3" => ModelArch::Phi3,
-            other => {
-                return Err(format!(
-                    "Unsupported GGUF architecture '{}'. Supported architectures in FerrousLLM: \
-                     llama, qwen2, qwen3, qwen3moe, qwen35, qwen4exp, lfm2, lfm2moe, gpt-oss, gemma2, gemma3, phi3, deepseek2.",
-                    other
-                ));
-            }
-        };
+        let cfg = ModelConfig::from_gguf(&gguf, opts.max_ctx)?;
         let tokenizer = Tokenizer::from_gguf(&gguf)?;
-
-        let pfx = arch_str;
-        let n_layers = gguf.get_u32(&format!("{pfx}.block_count")).ok_or("missing block_count")? as usize;
-        let dim = gguf.get_u32(&format!("{pfx}.embedding_length")).ok_or("missing embedding_length")? as usize;
-        let ffn_dim = gguf.get_u32(&format!("{pfx}.feed_forward_length")).unwrap_or(dim as u32 * 4) as usize;
-        let expert_ffn_dim = gguf.get_u32(&format!("{pfx}.expert_feed_forward_length")).unwrap_or(ffn_dim as u32) as usize;
-        let n_heads = gguf.get_u32(&format!("{pfx}.attention.head_count")).ok_or("missing head_count")? as usize;
-        if n_layers == 0 || dim == 0 || n_heads == 0 {
-            return Err(format!("Invalid GGUF dimensions: n_layers={n_layers}, dim={dim}, n_heads={n_heads}"));
-        }
-
-        let kv_heads_per_layer: Vec<usize> = match gguf.metadata.get(&format!("{pfx}.attention.head_count_kv")) {
-            Some(GgufValue::ArrU32(arr)) => arr.iter().map(|&x| x as usize).collect(),
-            Some(GgufValue::ArrI32(arr)) => arr.iter().map(|&x| x.max(0) as usize).collect(),
-            Some(v) => vec![v.as_u32().unwrap_or(n_heads as u32) as usize; n_layers],
-            None => vec![n_heads; n_layers],
-        };
-        if kv_heads_per_layer.len() < n_layers {
-            return Err(format!(
-                "Invalid GGUF: {pfx}.attention.head_count_kv len ({}) < block_count ({n_layers})",
-                kv_heads_per_layer.len()
-            ));
-        }
-        let n_kv_heads = kv_heads_per_layer.iter().copied().max().unwrap_or(n_heads).max(1);
-        let head_dim = gguf
-            .get_u32(&format!("{pfx}.attention.key_length"))
-            .map(|v| v as usize)
-            .unwrap_or(dim / n_heads);
-        if head_dim == 0 || head_dim > 256 {
-            return Err(format!("Unsupported GGUF attention head_dim={head_dim} (supported: 1..=256)"));
-        }
-        let rope_dim = gguf
-            .get_u32(&format!("{pfx}.rope.dimension_count"))
-            .map(|v| v as usize)
-            .unwrap_or(head_dim)
-            .min(head_dim);
+        let dim = cfg.dim;
         let tok_emb_info = gguf.tensor("token_embd.weight")?.clone();
-        if tok_emb_info.dims.len() < 2 {
-            return Err(format!("Corrupted GGUF: token_embd.weight must be 2D (got {}D)", tok_emb_info.dims.len()));
-        }
-        let vocab_size = tok_emb_info.dims[1] as usize;
-        let model_ctx = gguf.get_u32(&format!("{pfx}.context_length")).unwrap_or(4096) as usize;
-        let max_seq_len = opts.max_ctx.min(model_ctx).max(256);
-        let rms_eps = gguf
-            .get_f32(&format!("{pfx}.attention.layer_norm_rms_epsilon"))
-            .unwrap_or(1e-5);
-        let rope_base = gguf.get_f32(&format!("{pfx}.rope.freq_base")).unwrap_or(10000.0);
-        let rope_base_swa = match arch {
-            ModelArch::Gemma3 => gguf.get_f32(&format!("{pfx}.rope.freq_base_swa")).unwrap_or(10000.0),
-            ModelArch::Gemma2 => gguf.get_f32(&format!("{pfx}.rope.freq_base_swa")).unwrap_or(rope_base),
-            _ => gguf.get_f32(&format!("{pfx}.rope.freq_base_swa")).unwrap_or(rope_base),
-        };
-        let rope_factor = gguf.get_f32(&format!("{pfx}.rope.scaling.factor")).unwrap_or(1.0);
-        let rope_freq_scale = if rope_factor > 1.0 { 1.0 / rope_factor } else { 1.0 };
-        let is_yarn = gguf.get_str(&format!("{pfx}.rope.scaling.type")) == Some("yarn");
-        let yarn_ext_factor = if is_yarn { 1.0 } else { 0.0 };
-        let rope_attn_factor = gguf.get_f32(&format!("{pfx}.rope.scaling.attn_factor")).unwrap_or(1.0);
-        let yarn_attn_factor = if is_yarn {
-            rope_attn_factor * (0.1 * rope_factor.ln() + 1.0)
-        } else {
-            rope_attn_factor
-        };
-        let yarn_beta_fast = gguf.get_f32(&format!("{pfx}.rope.scaling.yarn_beta_fast")).unwrap_or(32.0);
-        let yarn_beta_slow = gguf.get_f32(&format!("{pfx}.rope.scaling.yarn_beta_slow")).unwrap_or(1.0);
-        let rope_orig_ctx = gguf
-            .get_u32(&format!("{pfx}.rope.scaling.original_context_length"))
-            .unwrap_or(4096) as usize;
-        let rope_mode = match arch {
-            ModelArch::Llama => 1,
-            _ => 0, // NeoX split-half for Qwen2, Qwen3, Qwen3MoE, LFM2MoE, gpt-oss, Gemma2, Gemma3, Phi3
-        };
-        let attn_scale = match arch {
-            ModelArch::Gemma2 if n_layers == 46 => 1.0 / ((dim / n_heads) as f32).sqrt(),
-            ModelArch::Gemma3 if n_layers == 62 => 1.0 / ((dim / n_heads) as f32).sqrt(),
-            _ => 1.0 / (head_dim as f32).sqrt(),
-        };
-        let attn_logit_softcap = if arch == ModelArch::Gemma2 {
-            gguf.get_f32(&format!("{pfx}.attn_logit_softcapping")).unwrap_or(50.0)
-        } else {
-            0.0
-        };
-        let final_logit_softcap = match arch {
-            ModelArch::Gemma2 => gguf.get_f32(&format!("{pfx}.final_logit_softcapping")).unwrap_or(30.0),
-            ModelArch::Gemma3 => gguf.get_f32(&format!("{pfx}.final_logit_softcapping")).unwrap_or(0.0),
-            _ => 0.0,
-        };
-        let embed_scale = match arch {
-            ModelArch::Gemma2 | ModelArch::Gemma3 => (dim as f32).sqrt(),
-            _ => 1.0,
-        };
-        let is_geglu = matches!(arch, ModelArch::Gemma2 | ModelArch::Gemma3);
-        let has_post_norms = matches!(arch, ModelArch::Gemma2 | ModelArch::Gemma3);
-        let n_experts = gguf.get_u32(&format!("{pfx}.expert_count")).unwrap_or(0) as usize;
-        let n_experts_used = gguf.get_u32(&format!("{pfx}.expert_used_count")).unwrap_or(0) as usize;
-        let leading_dense_blocks = gguf.get_u32(&format!("{pfx}.leading_dense_block_count")).unwrap_or(0) as usize;
-        let expert_gating_func = gguf.get_u32(&format!("{pfx}.expert_gating_func")).unwrap_or(1);
-        let sliding_window = match arch {
-            ModelArch::Phi3 => 0, // Matches llama.cpp phi3.cpp (Phi SWA disabled)
-            ModelArch::Gemma2 => gguf.get_u32(&format!("{pfx}.attention.sliding_window")).unwrap_or(4096) as usize,
-            _ => gguf.get_u32(&format!("{pfx}.attention.sliding_window")).unwrap_or(0) as usize,
-        };
-        let shortconv_l_cache = gguf.get_u32(&format!("{pfx}.shortconv.l_cache")).unwrap_or(3) as usize;
-
-        let cfg = ModelConfig {
-            arch,
-            n_layers,
-            dim,
-            ffn_dim,
-            expert_ffn_dim,
-            n_heads,
-            n_kv_heads,
-            head_dim,
-            rope_dim,
-            vocab_size,
-            max_seq_len,
-            rms_eps,
-            rope_base,
-            rope_base_swa,
-            rope_freq_scale,
-            yarn_ext_factor,
-            yarn_attn_factor,
-            yarn_beta_fast,
-            yarn_beta_slow,
-            rope_orig_ctx,
-            rope_mode,
-            attn_scale,
-            attn_logit_softcap,
-            final_logit_softcap,
-            embed_scale,
-            is_geglu,
-            has_post_norms,
-            n_experts,
-            n_experts_used,
-            leading_dense_blocks,
-            expert_gating_func,
-            sliding_window,
-            shortconv_l_cache,
-            kv_heads_per_layer,
-        };
 
         let vram_start = cuda.allocated_vram.load(std::sync::atomic::Ordering::Relaxed);
         let (free_vram, total_vram) = cuda.mem_info()?;
@@ -1583,7 +1593,7 @@ impl LlmModel {
         let moe_trunk_graphs = HashMap::new();
         let has_cpu_dense = n_cpu_dense_layers > 0;
 
-        let prefetch_max_k = std::env::var("FERROUS_PREFETCH_K")
+        let prefetch_max_k = std::env::var("BRUTAL_PREFETCH_K")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(1)

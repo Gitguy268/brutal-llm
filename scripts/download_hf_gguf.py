@@ -70,7 +70,7 @@ api_url = (
     else f"https://huggingface.co/api/models/{repo}/tree/main/{parent}"
 )
 with urllib.request.urlopen(
-    urllib.request.Request(api_url, headers={"User-Agent": "ferrous-llm"}),
+    urllib.request.Request(api_url, headers={"User-Agent": "brutal-llm"}),
     context=ctx,
     timeout=30,
 ) as r:
@@ -120,7 +120,7 @@ def fetch_chunk(item):
     for attempt in range(6):
         try:
             rreq = urllib.request.Request(
-                url, headers={"Range": f"bytes={s}-{e}", "User-Agent": "ferrous-llm"}
+                url, headers={"Range": f"bytes={s}-{e}", "User-Agent": "brutal-llm"}
             )
             with urllib.request.urlopen(rreq, context=ctx, timeout=180) as resp:
                 data = resp.read()

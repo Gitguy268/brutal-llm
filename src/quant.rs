@@ -2770,6 +2770,172 @@ pub fn detect_avx512_vnni() -> bool {
     }
 }
 
+// ============================================================================
+// NEON dot products (ARMv8.2 `dotprod`): weights are unpacked once per 32-weight
+// group and multiplied with every activation vector of the batch.
+// ============================================================================
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use super::{CpuQ8Block, GgmlType, f16_to_f32, read_u16_le};
+    use std::arch::aarch64::*;
+
+    /// Two runs of 16 weights, each with value = q * scale + min.
+    struct Group {
+        q: [int8x16_t; 2],
+        s: [f32; 2],
+        m: [f32; 2],
+    }
+
+    /// Bits `sh..` of each byte, masked.
+    #[inline(always)]
+    unsafe fn bits(v: uint8x16_t, sh: i32, mask: u8) -> uint8x16_t {
+        unsafe { vandq_u8(vshlq_u8(v, vdupq_n_s8(-sh as i8)), vdupq_n_u8(mask)) }
+    }
+
+    #[inline(always)]
+    unsafe fn group(ty: GgmlType, p: &[u8], j: usize, d: f32, dm: f32) -> Group {
+        unsafe {
+            let at = |o: usize| {
+                debug_assert!(o + 32 <= p.len());
+                [vld1q_u8(p.as_ptr().add(o)), vld1q_u8(p.as_ptr().add(o + 16))]
+            };
+            let signed = |a: uint8x16_t, off: i8| vsubq_s8(vreinterpretq_s8_u8(a), vdupq_n_s8(off));
+            match ty {
+                GgmlType::Q4K | GgmlType::Q5K => {
+                    let (sc, mn) = super::get_scale_min_k4(j, &p[4..16]);
+                    let (s, m) = (d * sc as f32, -dm * mn as f32);
+                    let five = ty == GgmlType::Q5K;
+                    let lo = at(if five { 48 } else { 16 } + 32 * (j / 2)).map(|v| bits(v, 4 * (j as i32 & 1), 15));
+                    let q = if five {
+                        let hi = at(16).map(|v| vshlq_n_u8::<4>(bits(v, j as i32, 1)));
+                        [vorrq_u8(lo[0], hi[0]), vorrq_u8(lo[1], hi[1])]
+                    } else {
+                        lo
+                    };
+                    Group { q: q.map(|v| vreinterpretq_s8_u8(v)), s: [s; 2], m: [m; 2] }
+                }
+                GgmlType::Q6K => {
+                    let (h, g) = (j / 4, j % 4);
+                    let lo = at(64 * h + 32 * (g & 1)).map(|v| bits(v, 4 * (g as i32 >> 1), 15));
+                    let hi = at(128 + 32 * h).map(|v| vshlq_n_u8::<4>(bits(v, 2 * g as i32, 3)));
+                    let s = [0, 1].map(|i| d * (p[192 + 2 * j + i] as i8) as f32);
+                    Group { q: [0, 1].map(|i| signed(vorrq_u8(lo[i], hi[i]), 32)), s, m: [0.0; 2] }
+                }
+                GgmlType::Q2K => {
+                    let q = at(16 + 32 * (j / 4)).map(|v| vreinterpretq_s8_u8(bits(v, 2 * (j as i32 % 4), 3)));
+                    let sc = [p[2 * j], p[2 * j + 1]];
+                    Group { q, s: sc.map(|b| d * (b & 15) as f32), m: sc.map(|b| -dm * (b >> 4) as f32) }
+                }
+                GgmlType::Q3K => {
+                    let lo = at(32 + 32 * (j / 4)).map(|v| bits(v, 2 * (j as i32 % 4), 3));
+                    let hi = at(0).map(|v| vshlq_n_u8::<2>(bits(v, j as i32, 1)));
+                    let sc = &p[96..108];
+                    let s = [0, 1].map(|i| {
+                        let k = 2 * j + i;
+                        let l = if k < 8 { sc[k] & 15 } else { sc[k - 8] >> 4 };
+                        let h = (sc[8 + k % 4] >> (2 * (k / 4))) & 3;
+                        d * ((l | (h << 4)) as i32 - 32) as f32
+                    });
+                    Group { q: [0, 1].map(|i| signed(vorrq_u8(lo[i], hi[i]), 4)), s, m: [0.0; 2] }
+                }
+                GgmlType::Q8_0 => Group { q: at(2).map(|v| vreinterpretq_s8_u8(v)), s: [d; 2], m: [0.0; 2] },
+                _ => {
+                    debug_assert_eq!(ty, GgmlType::Q4_0);
+                    let v = vld1q_u8(p.as_ptr().add(2));
+                    let q = [signed(bits(v, 0, 15), 8), signed(bits(v, 4, 15), 8)];
+                    Group { q, s: [d; 2], m: [0.0; 2] }
+                }
+            }
+        }
+    }
+
+    /// Returns false for formats without a NEON path.
+    #[target_feature(enable = "neon,dotprod")]
+    pub unsafe fn dot_multi(ty: GgmlType, w: &[u8], xs: &[&[CpuQ8Block]], outs: &mut [f32]) -> bool {
+        // Byte offsets of the block's scale and min.
+        let (bytes, groups, d_at, m_at) = match ty {
+            GgmlType::Q2K => (84, 8, 80, 82),
+            GgmlType::Q3K => (110, 8, 108, 108),
+            GgmlType::Q4K => (144, 8, 0, 2),
+            GgmlType::Q5K => (176, 8, 0, 2),
+            GgmlType::Q6K => (210, 8, 208, 208),
+            GgmlType::Q8_0 => (34, 1, 0, 0),
+            GgmlType::Q4_0 => (18, 1, 0, 0),
+            _ => return false,
+        };
+        if xs.len() > 16 {
+            return false;
+        }
+        unsafe {
+            let mut acc = [vdupq_n_f32(0.0); 16];
+            let mut off = [0.0f32; 16];
+            for (ib, p) in w.chunks_exact(bytes).enumerate() {
+                let d = f16_to_f32(read_u16_le(p, d_at));
+                let dm = f16_to_f32(read_u16_le(p, m_at));
+                for j in 0..groups {
+                    let g = group(ty, p, j, d, dm);
+                    for (b, x) in xs.iter().enumerate() {
+                        let x = &x[ib * groups + j];
+                        let zero = vdupq_n_s32(0);
+                        let x0 = vld1q_s8(x.qs.as_ptr());
+                        let x1 = vld1q_s8(x.qs.as_ptr().add(16));
+                        let i0 = vcvtq_f32_s32(vdotq_s32(zero, g.q[0], x0));
+                        let i1 = vcvtq_f32_s32(vdotq_s32(zero, g.q[1], x1));
+                        acc[b] = vfmaq_n_f32(vfmaq_n_f32(acc[b], i0, g.s[0] * x.d), i1, g.s[1] * x.d);
+                        off[b] += g.m[0] * x.s0 + g.m[1] * x.s1;
+                    }
+                }
+            }
+            for (b, o) in outs[..xs.len()].iter_mut().enumerate() {
+                *o = vaddvq_f32(acc[b]) + off[b];
+            }
+        }
+        true
+    }
+
+    /// Four halves to floats; the `f16` intrinsics are not stable yet.
+    #[inline(always)]
+    unsafe fn load_f16x4(p: *const u16) -> float32x4_t {
+        unsafe {
+            let h = vld1_u16(p);
+            let out: float32x4_t;
+            std::arch::asm!("fcvtl {o:v}.4s, {h:v}.4h", o = out(vreg) out, h = in(vreg) h, options(pure, nomem, nostack));
+            out
+        }
+    }
+
+    pub fn dot_f16(q: &[f32], k: &[u16]) -> f32 {
+        let n = q.len().min(k.len());
+        let mut sum;
+        unsafe {
+            let mut a = [vdupq_n_f32(0.0); 4];
+            for i in (0..n / 16 * 16).step_by(16) {
+                for (j, a) in a.iter_mut().enumerate() {
+                    *a = vfmaq_f32(*a, vld1q_f32(q.as_ptr().add(i + 4 * j)), load_f16x4(k.as_ptr().add(i + 4 * j)));
+                }
+            }
+            sum = vaddvq_f32(vaddq_f32(vaddq_f32(a[0], a[1]), vaddq_f32(a[2], a[3])));
+        }
+        for i in n / 16 * 16..n {
+            sum += q[i] * f16_to_f32(k[i]);
+        }
+        sum
+    }
+
+    pub fn axpy_f16(dst: &mut [f32], v: &[u16], w: f32) {
+        let n = dst.len().min(v.len());
+        for i in (0..n / 4 * 4).step_by(4) {
+            unsafe {
+                let d = dst.as_mut_ptr().add(i);
+                vst1q_f32(d, vfmaq_n_f32(vld1q_f32(d), load_f16x4(v.as_ptr().add(i)), w));
+            }
+        }
+        for i in n / 4 * 4..n {
+            dst[i] += w * f16_to_f32(v[i]);
+        }
+    }
+}
+
 /// Fast multi-batch dot product with pre-resolved SIMD flag (zero per-row feature check!).
 #[inline]
 pub fn vec_dot_quant_multi_dispatched(
@@ -2780,6 +2946,12 @@ pub fn vec_dot_quant_multi_dispatched(
     xs_q8: &[&[CpuQ8Block]],
     outs: &mut [f32],
 ) {
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = has_vnni;
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("dotprod") && unsafe { neon::dot_multi(ty, w_row, xs_q8, outs) } {
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if has_vnni {
         unsafe {
@@ -3601,6 +3773,9 @@ pub fn dot_f32_f16_fast(q: &[f32], k_f16: &[u16]) -> f32 {
     if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("f16c") && is_x86_feature_detected!("fma") {
         return unsafe { dot_f32_f16_avx2(q, k_f16) };
     }
+    #[cfg(target_arch = "aarch64")]
+    return neon::dot_f16(q, k_f16);
+    #[cfg(not(target_arch = "aarch64"))]
     q.iter().zip(k_f16.iter()).map(|(&a, &b)| a * f16_to_f32(b)).sum()
 }
 
@@ -3611,6 +3786,9 @@ pub fn axpy_f16_fast(dst: &mut [f32], v_f16: &[u16], weight: f32) {
         unsafe { axpy_f16_avx2(dst, v_f16, weight); }
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    neon::axpy_f16(dst, v_f16, weight);
+    #[cfg(not(target_arch = "aarch64"))]
     for (d, &v) in dst.iter_mut().zip(v_f16.iter()) {
         *d += weight * f16_to_f32(v);
     }

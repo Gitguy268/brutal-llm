@@ -28,6 +28,8 @@ unsafe extern "C" {
     fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64)
     -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> i32;
+    #[cfg(target_os = "macos")]
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
 }
 
 /// Zeroed, page-aligned anonymous memory. Returns null on failure, like `VirtualAlloc`.
@@ -239,6 +241,13 @@ impl DirectNvmeReader {
             }
             Err(e) => return Err(format!("DirectNvmeReader open failed for {path:?}: {e}")),
         };
+        // macOS has no O_DIRECT; F_NOCACHE keeps streamed experts out of the page cache.
+        #[cfg(target_os = "macos")]
+        unsafe {
+            use std::os::unix::io::AsRawFd;
+            const F_NOCACHE: i32 = 48;
+            fcntl(file.as_raw_fd(), F_NOCACHE, 1);
+        }
         let mut reader = Self {
             file: Arc::new(file),
             is_direct,
@@ -419,7 +428,7 @@ mod tests {
     use super::*;
 
     fn temp_file(name: &str, data: &[u8]) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!("ferrous_{name}_{}.bin", std::process::id()));
+        let path = std::env::temp_dir().join(format!("brutal_{name}_{}.bin", std::process::id()));
         std::fs::write(&path, data).unwrap();
         path
     }

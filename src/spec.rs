@@ -1,7 +1,8 @@
 use std::time::Instant;
 
-use crate::model::LlmModel;
+use crate::engine::Engine;
 use crate::profiler::{RunStats, dur_s};
+use crate::reflex::{AdaptiveK, Input, MAX_K, Outcome, Route};
 use crate::sampler::Sampler;
 use crate::tokenizer::Tokenizer;
 
@@ -12,6 +13,57 @@ pub enum SpecMode {
     Draft { k: usize },
     Mtp { k: usize },
     DFlash2 { k: usize },
+    /// Draft depth picked every round from measured cost and acceptance (`reflex.rs`).
+    Auto,
+}
+
+/// A mode plus what `Auto` has learned; keep one per loaded model so later requests start tuned.
+pub struct Speculator {
+    pub mode: SpecMode,
+    policy: AdaptiveK,
+}
+
+impl Speculator {
+    pub fn new(mode: SpecMode, has_draft_model: bool) -> Self {
+        Self { mode, policy: AdaptiveK::new(has_draft_model) }
+    }
+}
+
+/// Greedy tokens from the draft model, after bringing its cache level with the target's.
+#[allow(clippy::too_many_arguments)]
+fn draft_tokens(
+    d: &mut dyn Engine,
+    target: &dyn Engine,
+    kv_offset: usize,
+    history: &[u32],
+    cur_tok: u32,
+    cap: usize,
+    sampler: &mut Sampler,
+) -> Result<Vec<u32>, String> {
+    let mut props = Vec::with_capacity(cap);
+    let mut d_stats = RunStats::default();
+    let target_sync_pos = target.pos() + kv_offset;
+    if d.pos() > target_sync_pos {
+        d.rollback_kv(target_sync_pos);
+    }
+    while d.pos() < target_sync_pos {
+        let miss_tok = history[d.pos() - kv_offset];
+        d.forward_tokens(&[miss_tok], true, true, &mut d_stats)?;
+    }
+    let mut dt = cur_tok;
+    for _ in 0..cap {
+        if d.pos() + 1 >= d.max_seq() {
+            break;
+        }
+        let (next_d, _) = d.forward_tokens(&[dt], true, true, &mut d_stats)?;
+        let nt = next_d.unwrap_or_else(|| sampler.sample(d.logits_row_mut(0), history));
+        props.push(nt);
+        dt = nt;
+        if target.tokenizer().is_stop(nt) {
+            break;
+        }
+    }
+    Ok(props)
 }
 
 /// Zero-VRAM Multi-Order Prompt & Suffix N-Gram Lookup Speculator
@@ -48,12 +100,12 @@ pub fn propose_ngram(history: &[u32], n: usize, k: usize) -> Vec<u32> {
 /// - N-Gram prompt/suffix speculative decoding (zero extra VRAM, works on ANY model!)
 /// - VRAM-pinned Draft-Model speculative decoding (e.g., Qwen3-0.6B drafting for Qwen3-30B-A3B!)
 pub fn generate(
-    target: &mut LlmModel,
-    draft: Option<&mut LlmModel>,
+    target: &mut dyn Engine,
+    draft: Option<&mut dyn Engine>,
     prompt_tokens: &[u32],
     max_new_tokens: usize,
     sampler: &mut Sampler,
-    spec_mode: SpecMode,
+    spec: &mut Speculator,
     on_token: impl FnMut(u32, &Tokenizer),
 ) -> Result<(Vec<u32>, RunStats), String> {
     let mut history = Vec::new();
@@ -65,7 +117,7 @@ pub fn generate(
         true,
         max_new_tokens,
         sampler,
-        spec_mode,
+        spec,
         on_token,
     )
 }
@@ -74,14 +126,14 @@ pub fn generate(
 /// state for instant multi-turn interactive chat while keeping Tier 0 VRAM experts 100% hot!
 #[allow(clippy::too_many_arguments)]
 pub fn generate_incremental(
-    target: &mut LlmModel,
-    mut draft: Option<&mut LlmModel>,
+    target: &mut dyn Engine,
+    mut draft: Option<&mut dyn Engine>,
     prompt_tokens: &[u32],
     history: &mut Vec<u32>,
     reset_kv: bool,
     max_new_tokens: usize,
     sampler: &mut Sampler,
-    spec_mode: SpecMode,
+    spec: &mut Speculator,
     mut on_token: impl FnMut(u32, &Tokenizer),
 ) -> Result<(Vec<u32>, RunStats), String> {
     let mut stats = RunStats::default();
@@ -91,7 +143,7 @@ pub fn generate_incremental(
 
     if reset_kv {
         target.reset_cache()?;
-        if let Some(d) = draft.as_deref_mut() {
+        if let Some(d) = draft.as_mut() {
             d.reset_cache()?;
         }
         history.clear();
@@ -99,7 +151,7 @@ pub fn generate_incremental(
 
     // 1. Prompt Prefill (batched in chunks up to max_batch)
     let t_prompt = Instant::now();
-    let max_b = target.scratch.max_batch;
+    let max_b = target.max_batch();
     let greedy_fast = sampler.cfg.temperature <= 1e-6 && sampler.cfg.repeat_penalty <= 1.0001;
     let mut first_tok: u32 = 0;
 
@@ -125,15 +177,15 @@ pub fn generate_incremental(
 
     // Prefill draft model if provided (auto-align thinking draft with non-thinking target!)
     let mut draft_kv_offset: usize = 0;
-    if let Some(d) = draft.as_deref_mut() {
+    if let Some(d) = draft.as_mut() {
         let mut d_prompt = prompt_tokens.to_vec();
-        if d.tokenizer.has_think_template && !target.tokenizer.has_think_template {
-            let extra = d.tokenizer.encode("<think>\n\n</think>\n\n", Some(false));
+        if d.tokenizer().has_think_template && !target.tokenizer().has_think_template {
+            let extra = d.tokenizer().encode("<think>\n\n</think>\n\n", Some(false));
             draft_kv_offset = extra.len();
             d_prompt.extend_from_slice(&extra);
         }
         let mut d_stats = RunStats::default();
-        let d_max_b = d.scratch.max_batch;
+        let d_max_b = d.max_batch();
         let mut di = 0;
         while di < d_prompt.len() {
             let end = (di + d_max_b).min(d_prompt.len());
@@ -147,7 +199,8 @@ pub fn generate_incremental(
     stats.prompt_time_s = prompt_dt;
     stats.ttft_ms = prompt_dt * 1000.0;
 
-    let mut generated: Vec<u32> = Vec::with_capacity(max_new_tokens);
+    let mut generated: Vec<u32> = Vec::with_capacity(max_new_tokens.min(target.max_seq()));
+    spec.policy.begin_request();
 
     if max_new_tokens == 0 {
         target.update_peak_mem(&mut stats);
@@ -157,8 +210,8 @@ pub fn generate_incremental(
     // Emit first generated token from prompt eval
     history.push(first_tok);
     generated.push(first_tok);
-    on_token(first_tok, &target.tokenizer);
-    if target.tokenizer.is_stop(first_tok) || generated.len() >= max_new_tokens {
+    on_token(first_tok, target.tokenizer());
+    if target.tokenizer().is_stop(first_tok) || generated.len() >= max_new_tokens {
         target.update_peak_mem(&mut stats);
         return Ok((generated, stats));
     }
@@ -172,55 +225,48 @@ pub fn generate_incremental(
 
     while generated.len() < max_new_tokens {
         let rem = max_new_tokens - generated.len();
-        if target.kv.pos + 2 >= target.kv.max_seq {
+        if target.pos() + 2 >= target.max_seq() {
             break;
         }
 
         // Propose draft tokens if speculation is enabled
-        let proposed: Vec<u32> = match spec_mode {
+        let t_round = Instant::now();
+        // A verify batch holds the current token plus the drafts and must fit the context.
+        let room = (rem - 1).min(target.max_batch() - 1).min(target.max_seq() - target.pos() - 2);
+        let mut route = Route::Model;
+        let proposed: Vec<u32> = match spec.mode {
             SpecMode::None | SpecMode::Mtp { .. } | SpecMode::DFlash2 { .. } => Vec::new(),
-            SpecMode::Ngram { n, k } => {
-                let cap = k.min(rem.saturating_sub(1)).min(target.scratch.max_batch.saturating_sub(1));
-                propose_ngram(history, n, cap)
-            }
-            SpecMode::Draft { k } => {
-                if let Some(d) = draft.as_deref_mut() {
+            SpecMode::Ngram { n, k } => propose_ngram(history, n, k.min(room)),
+            SpecMode::Draft { k } => match draft.as_mut() {
+                Some(d) => {
                     let t_d = Instant::now();
-                    let cap = k.min(rem.saturating_sub(1)).min(target.scratch.max_batch.saturating_sub(1));
-                    let mut props = Vec::with_capacity(cap);
-                    let mut d_stats = RunStats::default();
-                    // Keep draft KV cache 100% synchronized with target KV cache (accounting for draft_kv_offset)!
-                    let target_sync_pos = target.kv.pos + draft_kv_offset;
-                    if d.kv.pos > target_sync_pos {
-                        d.rollback_kv(target_sync_pos);
-                    }
-                    while d.kv.pos < target_sync_pos {
-                        let miss_tok = history[d.kv.pos - draft_kv_offset];
-                        let _ = d.forward_tokens(&[miss_tok], true, true, &mut d_stats)?;
-                    }
-                    let mut dt = cur_tok;
-                    for _ in 0..cap {
-                        if d.kv.pos + 1 >= d.kv.max_seq {
-                            break;
-                        }
-                        let (next_d, _) = d.forward_tokens(&[dt], true, true, &mut d_stats)?;
-                        let nt = next_d.unwrap_or_else(|| {
-                            let lg = d.logits_row_mut(0);
-                            sampler.sample(lg, history)
-                        });
-                        props.push(nt);
-                        dt = nt;
-                        if target.tokenizer.is_stop(nt) {
-                            break;
-                        }
-                    }
+                    let p = draft_tokens(&mut **d, &*target, draft_kv_offset, history, cur_tok, k.min(room), sampler)?;
                     stats.t_spec_draft_s += dur_s(t_d.elapsed());
-                    props
-                } else {
-                    Vec::new()
+                    p
+                }
+                None => Vec::new(),
+            },
+            SpecMode::Auto => {
+                let mut copy = propose_ngram(history, 3, MAX_K.min(room));
+                // Without a draft model, n-gram lookup is the main drafter.
+                let (max_k, copy_len) = if draft.is_some() { (MAX_K.min(room), copy.len()) } else { (copy.len(), 0) };
+                let c = spec.policy.decide(&Input { max_k, base_k: 4, copy_len, max_drafts: room });
+                route = c.route;
+                match draft.as_mut() {
+                    Some(d) if c.route == Route::Model => {
+                        let t_d = Instant::now();
+                        let p = draft_tokens(&mut **d, &*target, draft_kv_offset, history, cur_tok, c.k.min(room), sampler)?;
+                        stats.t_spec_draft_s += dur_s(t_d.elapsed());
+                        p
+                    }
+                    _ => {
+                        copy.truncate(c.k);
+                        copy
+                    }
                 }
             }
         };
+        let emitted_before = generated.len();
 
         if proposed.is_empty() {
             // Standard single-token decode step (with GPU argmax fast path!)
@@ -242,20 +288,20 @@ pub fn generate_incremental(
                 steady_start_toks = stats.decode_tokens;
                 first5_recorded = true;
             }
-            on_token(next_tok, &target.tokenizer);
-            if target.tokenizer.is_stop(next_tok) {
+            on_token(next_tok, target.tokenizer());
+            if spec.mode == SpecMode::Auto {
+                let round_ms = dur_s(t_round.elapsed()) as f32 * 1e3;
+                spec.policy.observe(&Outcome { route: Route::Mono, offered: 0, matched: 0, emitted: 1, round_ms });
+            }
+            if target.tokenizer().is_stop(next_tok) {
                 break;
             }
         } else {
             // Batched Speculative Verification Step:
             // Feed `[cur_tok, proposed[0], ..., proposed[m-1]]` in ONE batched forward pass!
             let m = proposed.len();
-            let kv_before = target.kv.pos;
-            let conv_snap = if target.cfg.arch == crate::model::ModelArch::Lfm2Moe {
-                Some(target.snapshot_conv_states()?)
-            } else {
-                None
-            };
+            let kv_before = target.pos();
+            let conv_snap = target.recurrent_snapshot()?;
 
             let mut batch_in = Vec::with_capacity(m + 1);
             batch_in.push(cur_tok);
@@ -285,8 +331,8 @@ pub fn generate_incremental(
                     history.push(target_tok);
                     generated.push(target_tok);
                     stats.decode_tokens += 1;
-                    on_token(target_tok, &target.tokenizer);
-                    if target.tokenizer.is_stop(target_tok) || generated.len() >= max_new_tokens {
+                    on_token(target_tok, target.tokenizer());
+                    if target.tokenizer().is_stop(target_tok) || generated.len() >= max_new_tokens {
                         stopped = true;
                         break;
                     }
@@ -319,7 +365,7 @@ pub fn generate_incremental(
                 // If LFM2 shortconv had a partial rejection, cleanly replay accepted tokens from conv snapshot
                 if let Some(snap) = conv_snap {
                     if accepted < m {
-                        target.restore_conv_states(&snap)?;
+                        target.restore_recurrent(&snap)?;
                         // Re-sync conv state for accepted prefix on next turn via lightweight step
                         let mut dummy = RunStats::default();
                         target.rollback_kv(kv_before);
@@ -338,8 +384,17 @@ pub fn generate_incremental(
                     first5_recorded = true;
                 }
                 cur_tok = bonus_tok;
-                on_token(bonus_tok, &target.tokenizer);
-                if target.tokenizer.is_stop(bonus_tok) {
+                on_token(bonus_tok, target.tokenizer());
+                if spec.mode == SpecMode::Auto {
+                    spec.policy.observe(&Outcome {
+                        route,
+                        offered: m,
+                        matched: accepted,
+                        emitted: generated.len() - emitted_before,
+                        round_ms: dur_s(t_round.elapsed()) as f32 * 1e3,
+                    });
+                }
+                if target.tokenizer().is_stop(bonus_tok) {
                     break;
                 }
             } else {

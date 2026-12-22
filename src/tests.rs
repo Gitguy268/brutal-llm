@@ -11,7 +11,7 @@ use crate::quant::{
 use crate::spec::propose_ngram;
 use crate::tiered::{DirectNvmeReader, DirectReadRaw, DirectReadReq, ExpertKey, RamExpertCache};
 
-fn pseudo_rng(seed: &mut u64) -> f32 {
+pub(crate) fn pseudo_rng(seed: &mut u64) -> f32 {
     let mut x = *seed;
     x ^= x >> 12;
     x ^= x << 25;
@@ -22,7 +22,7 @@ fn pseudo_rng(seed: &mut u64) -> f32 {
     u * 2.0 - 1.0
 }
 
-fn make_random_quant_row(ty: GgmlType, k: usize, seed: &mut u64) -> Vec<u8> {
+pub(crate) fn make_random_quant_row(ty: GgmlType, k: usize, seed: &mut u64) -> Vec<u8> {
     let rb = ty.row_bytes(k);
     let mut buf = vec![0u8; rb];
     for b in &mut buf {
@@ -99,7 +99,47 @@ fn make_random_quant_row(ty: GgmlType, k: usize, seed: &mut u64) -> Vec<u8> {
     buf
 }
 
+/// The same check without a GPU, so every platform tests its own SIMD path.
 #[test]
+fn cpu_dot_products_match_the_scalar_reference() {
+    let (n, k) = (9usize, 768usize);
+    let mut seed = 0xBEEF_0123_4567_89ABu64;
+    let xs: Vec<Vec<f32>> = (0..3).map(|_| (0..k).map(|_| pseudo_rng(&mut seed)).collect()).collect();
+    let q8: Vec<Vec<CpuQ8Block>> = xs
+        .iter()
+        .map(|x| {
+            let mut q = Vec::new();
+            quantize_f32_to_cpu_q8(x, &mut q);
+            q
+        })
+        .collect();
+    let xs: Vec<&[f32]> = xs.iter().map(|v| v.as_slice()).collect();
+    let q8: Vec<&[CpuQ8Block]> = q8.iter().map(|v| v.as_slice()).collect();
+    let pool = CpuPool::new(2);
+    for ty in [GgmlType::Q2K, GgmlType::Q3K, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::F16, GgmlType::F32] {
+        let mut w = Vec::new();
+        let mut want = vec![(0.0f32, 0.0f32); 3 * n];
+        for r in 0..n {
+            let row = make_random_quant_row(ty, k, &mut seed);
+            let mut f = vec![0.0f32; k];
+            dequantize_row(ty, &row, &mut f);
+            w.extend(row);
+            for (b, x) in xs.iter().enumerate() {
+                let p = f.iter().zip(*x).map(|(a, b)| a * b);
+                want[b * n + r] = (p.clone().sum(), p.map(f32::abs).sum());
+            }
+        }
+        let mut y = vec![0.0f32; 3 * n];
+        pool.matmul_quant_batch(ty, &w, None, n, k, &xs, &q8, &mut y);
+        for (y, (want, size)) in y.iter().zip(want) {
+            // Activations are rounded to 8 bits.
+            assert!((y - want).abs() <= 0.006 * size.max(1.0), "{ty:?}: {y} vs {want}");
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(no_cuda, ignore = "needs an NVIDIA GPU")]
 fn test_all_quant_cpu_and_cuda_vs_fp32_ref() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -281,6 +321,7 @@ fn test_all_quant_cpu_and_cuda_vs_fp32_ref() {
 }
 
 #[test]
+#[cfg_attr(no_cuda, ignore = "needs an NVIDIA GPU")]
 fn test_cuda_rmsnorm_rope_gqa_attention_and_sinks() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -417,7 +458,7 @@ fn test_tiered_lru_direct_nvme_and_ngram_spec() {
     assert!(!prot.contains(&ev), "Protected active slot was evicted!");
 
     // 2. Test DirectNvmeReader with unaligned offsets & lengths on a real temp file
-    let tmp = std::env::temp_dir().join("ferrous_direct_io_test.bin");
+    let tmp = std::env::temp_dir().join("brutal_direct_io_test.bin");
     let data: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 131 + 17) & 0xFF) as u8).collect();
     std::fs::write(&tmp, &data).unwrap();
     {
@@ -468,6 +509,7 @@ fn test_tiered_lru_direct_nvme_and_ngram_spec() {
 }
 
 #[test]
+#[cfg_attr(no_cuda, ignore = "needs an NVIDIA GPU")]
 fn test_cuda_swiglu_oai_shortconv_and_moe_routing() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -539,6 +581,7 @@ fn test_cuda_swiglu_oai_shortconv_and_moe_routing() {
 }
 
 #[test]
+#[cfg_attr(no_cuda, ignore = "needs an NVIDIA GPU")]
 fn test_cuda_batched_moe_q2k_q3k_vs_fp32_ref() {
     // Validates the 3-launch batched GPU MoE pipeline (Q2_K gate/up + SwiGLU+Q8_1 + Q3_K down-add)
     // specifically at K_effn=768 (nb_k=3, odd superblock count!) and B=3 multi-token speculative batch!
@@ -696,6 +739,7 @@ fn test_cuda_batched_moe_q2k_q3k_vs_fp32_ref() {
 }
 
 #[test]
+#[cfg_attr(no_cuda, ignore = "needs an NVIDIA GPU")]
 fn test_cpu_vs_gpu_rope_and_f16c_gqa_parity() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -802,6 +846,7 @@ fn test_cpu_vs_gpu_rope_and_f16c_gqa_parity() {
 }
 
 #[test]
+#[cfg_attr(no_cuda, ignore = "needs an NVIDIA GPU")]
 fn test_wave7a_fused_attn_indirect_moe_and_2row_vnni() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -1088,6 +1133,7 @@ fn test_wave7a_fused_attn_indirect_moe_and_2row_vnni() {
 }
 
 #[test]
+#[cfg_attr(no_cuda, ignore = "needs an NVIDIA GPU")]
 fn test_qwen4_hc_gdn_ple_shexp_mtp_vs_fp32_ref() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -1433,6 +1479,7 @@ fn test_qwen4_hc_gdn_ple_shexp_mtp_vs_fp32_ref() {
 }
 
 #[test]
+#[cfg_attr(no_cuda, ignore = "needs an NVIDIA GPU")]
 fn test_qwen4_fullattn_hd256_q8_0_q5k_and_shexp_vs_fp32_ref() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -1743,6 +1790,7 @@ fn test_qwen4_fullattn_hd256_q8_0_q5k_and_shexp_vs_fp32_ref() {
 }
 
 #[test]
+#[cfg_attr(no_cuda, ignore = "needs an NVIDIA GPU")]
 fn test_strict_exact_q8_1_cpu_vs_gpu_parity() {
     use crate::quant::vec_dot_quant_multi_dispatched;
 
@@ -2176,6 +2224,7 @@ fn test_sampler_unique_repeat_penalty_and_determinism() {
 }
 
 #[test]
+#[cfg_attr(no_cuda, ignore = "needs an NVIDIA GPU")]
 fn test_cpu_gpu_q8_1_quantizer_rounding_parity() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -2213,6 +2262,7 @@ fn test_cpu_gpu_q8_1_quantizer_rounding_parity() {
 }
 
 #[test]
+#[cfg_attr(no_cuda, ignore = "needs an NVIDIA GPU")]
 fn test_gemma2_gemma3_and_phi4_cuda_primitives() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -2462,6 +2512,7 @@ fn test_gemma2_gemma3_and_phi4_cuda_primitives() {
 }
 
 #[test]
+#[cfg_attr(no_cuda, ignore = "needs an NVIDIA GPU")]
 fn test_qwen35_silu_gdn_norm_and_pack_ba() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -2534,6 +2585,7 @@ fn test_qwen35_silu_gdn_norm_and_pack_ba() {
 }
 
 #[test]
+#[cfg_attr(no_cuda, ignore = "needs an NVIDIA GPU")]
 fn test_deepseek2_mla_absorbed_vs_unabsorbed_and_routing() {
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
@@ -2647,6 +2699,7 @@ fn test_deepseek2_mla_absorbed_vs_unabsorbed_and_routing() {
 }
 
 #[test]
+#[cfg_attr(no_cuda, ignore = "needs an NVIDIA GPU")]
 fn test_corrupted_truncated_unsupported_and_mmproj_gguf_rejection() {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -2680,21 +2733,21 @@ fn test_corrupted_truncated_unsupported_and_mmproj_gguf_rejection() {
     };
 
     // 1. Bad magic
-    let p1 = dir.join(format!("ferrous_bad_magic_{pid}.gguf"));
+    let p1 = dir.join(format!("brutal_bad_magic_{pid}.gguf"));
     std::fs::write(&p1, b"NOPE1234567890123456").unwrap();
     let e1 = crate::gguf::GgufFile::open(&p1).err().expect("bad magic must fail");
     assert!(e1.contains("Invalid GGUF magic"), "unexpected err: {e1}");
     let _ = std::fs::remove_file(&p1);
 
     // 2. Truncated tensor payload (header claims 1024 F32 = 4096 bytes, file only has 64 bytes!)
-    let p2 = dir.join(format!("ferrous_trunc_{pid}.gguf"));
+    let p2 = dir.join(format!("brutal_trunc_{pid}.gguf"));
     write_gguf_header(&p2, 3, 1, &[("general.architecture", "llama")], Some(("blk.0.attn_norm.weight", &[1024], 0, 0)), 64);
     let e2 = crate::gguf::GgufFile::open(&p2).err().expect("truncated tensor must fail");
     assert!(e2.contains("Truncated") || e2.contains("past EOF"), "unexpected err: {e2}");
     let _ = std::fs::remove_file(&p2);
 
     // 3. Unknown GGML type ID 999
-    let p3 = dir.join(format!("ferrous_bad_ty_{pid}.gguf"));
+    let p3 = dir.join(format!("brutal_bad_ty_{pid}.gguf"));
     write_gguf_header(&p3, 3, 1, &[("general.architecture", "llama")], Some(("w", &[64], 999, 0)), 256);
     let e3 = crate::gguf::GgufFile::open(&p3).err().expect("unknown type must fail");
     assert!(e3.contains("Unsupported GGML type"), "unexpected err: {e3}");
@@ -2703,7 +2756,7 @@ fn test_corrupted_truncated_unsupported_and_mmproj_gguf_rejection() {
     // 4. Unsupported architecture fails cleanly via real LlmModel::load (never silently falls back to Llama!)
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
     let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
-    let p4 = dir.join(format!("ferrous_unsup_arch_{pid}.gguf"));
+    let p4 = dir.join(format!("brutal_unsup_arch_{pid}.gguf"));
     write_gguf_header(&p4, 3, 0, &[("general.architecture", "totally_unknown_arch_xyz")], None, 0);
     let e4 = crate::model::LlmModel::load(p4.to_str().unwrap(), Arc::clone(&cuda), Arc::clone(&kernels), &crate::model::LoadOptions::default())
         .err().expect("unknown arch must fail");
@@ -2711,7 +2764,7 @@ fn test_corrupted_truncated_unsupported_and_mmproj_gguf_rejection() {
     let _ = std::fs::remove_file(&p4);
 
     // 5. Vision projector (mmproj / clip) fails cleanly with helpful message!
-    let p5 = dir.join(format!("ferrous_mmproj_{pid}.gguf"));
+    let p5 = dir.join(format!("brutal_mmproj_{pid}.gguf"));
     write_gguf_header(&p5, 3, 0, &[("general.architecture", "clip"), ("general.type", "mmproj")], None, 0);
     let e5 = crate::model::LlmModel::load(p5.to_str().unwrap(), Arc::clone(&cuda), Arc::clone(&kernels), &crate::model::LoadOptions::default())
         .err().expect("mmproj must fail");
@@ -2719,7 +2772,7 @@ fn test_corrupted_truncated_unsupported_and_mmproj_gguf_rejection() {
     let _ = std::fs::remove_file(&p5);
 
     // 6. Missing general.architecture must NOT default to "llama"
-    let p6 = dir.join(format!("ferrous_no_arch_{pid}.gguf"));
+    let p6 = dir.join(format!("brutal_no_arch_{pid}.gguf"));
     write_gguf_header(&p6, 3, 0, &[], None, 0);
     let g6 = crate::gguf::GgufFile::open(&p6).unwrap();
     assert_eq!(g6.arch(), "unknown");
@@ -2729,7 +2782,7 @@ fn test_corrupted_truncated_unsupported_and_mmproj_gguf_rejection() {
     let _ = std::fs::remove_file(&p6);
 
     // 7. Adversarial integer overflow (u64::MAX string length) & OOM array count in GgufFile::open
-    let p7 = dir.join(format!("ferrous_overflow_{pid}.gguf"));
+    let p7 = dir.join(format!("brutal_overflow_{pid}.gguf"));
     {
         let mut buf = Vec::new();
         buf.extend_from_slice(b"GGUF");
@@ -2741,7 +2794,7 @@ fn test_corrupted_truncated_unsupported_and_mmproj_gguf_rejection() {
         assert!(crate::gguf::GgufFile::open(&p7).is_err(), "u64::MAX string len must error cleanly");
         let _ = std::fs::remove_file(&p7);
     }
-    let p8 = dir.join(format!("ferrous_oom_arr_{pid}.gguf"));
+    let p8 = dir.join(format!("brutal_oom_arr_{pid}.gguf"));
     {
         let mut buf = Vec::new();
         buf.extend_from_slice(b"GGUF");
@@ -2760,7 +2813,7 @@ fn test_corrupted_truncated_unsupported_and_mmproj_gguf_rejection() {
     }
 
     // 8. GgufSplitMeta::open hardening: alignment=0 (no div-by-zero!), ne0 % block_size != 0, huge tensor_count
-    let p9 = dir.join(format!("ferrous_split_align0_{pid}.gguf"));
+    let p9 = dir.join(format!("brutal_split_align0_{pid}.gguf"));
     {
         let mut buf = Vec::new();
         buf.extend_from_slice(b"GGUF");
@@ -2777,7 +2830,7 @@ fn test_corrupted_truncated_unsupported_and_mmproj_gguf_rejection() {
         assert!(e9.contains("general.alignment"), "unexpected err: {e9}");
         let _ = std::fs::remove_file(&p9);
     }
-    let p10 = dir.join(format!("ferrous_split_bad_ne0_{pid}.gguf"));
+    let p10 = dir.join(format!("brutal_split_bad_ne0_{pid}.gguf"));
     write_gguf_header(&p10, 3, 1, &[], Some(("w", &[30], 2, 0)), 1024); // Q4_0 block_size=32, ne0=30!
     let e10 = crate::gguf::GgufSplitMeta::open(&p10).err().expect("ne0 % bs != 0 split must fail");
     assert!(e10.contains("not divisible"), "unexpected err: {e10}");
@@ -2908,6 +2961,7 @@ fn test_new_quants_independent_bit_vectors() {
 }
 
 #[test]
+#[cfg_attr(no_cuda, ignore = "needs an NVIDIA GPU")]
 fn test_qk_norm_rope_kv_update_zero_q_heads_mtp_catchup() {
     // Regression test for Qwen4 MTP KV-only catchup (`n_q_heads == 0, q == 0, q_norm_w == 0`).
     let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));

@@ -136,7 +136,7 @@ const NVCC: &str = if cfg!(windows) { "nvcc.exe" } else { "nvcc" };
 const LIST_SEP: &str = if cfg!(windows) { ";" } else { ":" };
 
 fn main() {
-    println!("cargo::rustc-check-cfg=cfg(ferrous_no_cuda)");
+    println!("cargo::rustc-check-cfg=cfg(no_cuda)");
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let kernels_dir = manifest_dir.join("kernels");
@@ -150,10 +150,26 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
-    println!("cargo:rerun-if-env-changed=FERROUS_CUDA_ARCH");
+    println!("cargo:rerun-if-env-changed=BRUTAL_CUDA_ARCH");
+
+    println!("cargo:rerun-if-env-changed=BRUTAL_PTX_DIR");
+
+    // CUDA does not exist on macOS.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo::rustc-cfg=no_cuda");
+        return;
+    }
+    // Prebuilt kernels (release builds compile the PTX once and reuse it on every OS).
+    if let Some(dir) = env::var_os("BRUTAL_PTX_DIR") {
+        for f in ["quant_gemv.ptx", "ops.ptx", "attention.ptx", "qwen4.ptx"] {
+            let src = Path::new(&dir).join(f);
+            std::fs::copy(&src, out_dir.join(f)).unwrap_or_else(|e| panic!("BRUTAL_PTX_DIR: cannot copy {src:?}: {e}"));
+        }
+        return;
+    }
 
     // Target sm_75 PTX by default so the single binary runs across GTX 16xx, RTX 20xx, 30xx, 40xx & 50xx!
-    let cuda_arch = env::var("FERROUS_CUDA_ARCH").unwrap_or_else(|_| "sm_75".to_string());
+    let cuda_arch = env::var("BRUTAL_CUDA_ARCH").unwrap_or_else(|_| "sm_75".to_string());
 
     // Fast, MSVC-independent path: if local .toolchain/cuda12/bin/nvrtc64_120_0.dll exists (and no CUDA_PATH override),
     // compile via official NVIDIA CUDA 12.0 NVRTC -> PTX 8.0 (runs on 2023+ GeForce 528 through 2026 RTX 50-series!).
@@ -257,6 +273,15 @@ fn main() {
         .chain(std::iter::once(old_inc))
         .collect::<Vec<_>>()
         .join(LIST_SEP);
+
+    // No CUDA toolkit: build the CPU backend only. An explicit CUDA_PATH still has to work.
+    if env::var_os("CUDA_PATH").is_none()
+        && Command::new(&nvcc).env("PATH", &new_path).arg("--version").output().is_err()
+    {
+        println!("cargo:warning=nvcc not found: building without the CUDA backend");
+        println!("cargo::rustc-cfg=no_cuda");
+        return;
+    }
 
     let arch_flag = format!("-arch={cuda_arch}");
 
