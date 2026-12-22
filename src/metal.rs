@@ -150,6 +150,19 @@ fn format_of(ty: GgmlType) -> Option<Format> {
     }
 }
 
+/// The single-query attention kernel for a head size.
+fn attn_vec(head_dim: usize) -> Option<&'static str> {
+    Some(match head_dim {
+        32 => "attn_vec_32",
+        64 => "attn_vec_64",
+        96 => "attn_vec_96",
+        128 => "attn_vec_128",
+        192 => "attn_vec_192",
+        256 => "attn_vec_256",
+        _ => return None,
+    })
+}
+
 type PipeKey = (&'static str, [i32; 3]);
 
 struct Gpu {
@@ -276,6 +289,8 @@ const PAGE: usize = 16384;
 /// Largest batch the `mv` kernels take; above it `mm` is used, and only for prompts.
 const MV_MAX: usize = 16;
 const PREFILL: usize = 512;
+/// Threadgroup memory of `attn_mat`: four simdgroups with 448 floats each.
+const ATTN_MAT_BYTES: usize = 4 * 448 * 4;
 
 #[repr(C)]
 struct MulArgs {
@@ -360,8 +375,10 @@ impl Pass<'_> {
     /// Run everything encoded so far and wait for it.
     fn finish(self) -> Result<(), String> {
         msg![(); self.enc, "endEncoding"];
+        let t0 = Instant::now();
         msg![(); self.cb, "commit"];
         msg![(); self.cb, "waitUntilCompleted"];
+        if std::env::var("DBG").is_ok() { eprintln!("wall {:.2} gpu {:.2} ms", dur_s(t0.elapsed())*1e3, (msg![f64; self.cb, "GPUEndTime"] - msg![f64; self.cb, "GPUStartTime"])*1e3); }
         const ERROR: usize = 5;
         if msg![usize; self.cb, "status"] == ERROR {
             return Err(format!("Metal command failed: {}", error_text(msg![Id; self.cb, "error"])));
@@ -387,7 +404,12 @@ impl Mat {
 
     fn mul(&self, p: &Pass, w: At, x: At, y: At, b: usize) {
         if b <= MV_MAX {
-            p.groups((self.f.mv, [b as i32, 0, 0]), &self.args(b), &[w, x, y], &[], self.n.div_ceil(16), 1, 128);
+            // More than eight vectors at once run out of registers.
+            for at in (0..b).step_by(8) {
+                let n = (b - at).min(8);
+                let bufs = [w, At(x.0, x.1 + at * self.k * 4), At(y.0, y.1 + at * self.n * 4)];
+                p.groups((self.f.mv, [n as i32, 0, 0]), &self.args(n), &bufs, &[], self.n.div_ceil(16), 1, 128);
+            }
         } else {
             p.groups((self.f.mm, [0; 3]), &self.args(b), &[w, x, y], &[8192], b.div_ceil(32), self.n.div_ceil(64), 128);
         }
@@ -563,7 +585,7 @@ impl MetalModel {
                 return Err(format!("the Metal kernels do not cover {} ({})", t.ggml_type.name(), t.name));
             }
         }
-        if c.head_dim % 8 != 0 || c.rope_dim != c.head_dim || c.dim % 32 != 0 {
+        if attn_vec(c.head_dim).is_none() || c.rope_dim != c.head_dim || c.dim % 32 != 0 {
             return Err(format!("the Metal kernels do not cover head_dim={} rope_dim={} dim={}", c.head_dim, c.rope_dim, c.dim));
         }
         let gpu = Gpu::new()?;
@@ -762,10 +784,10 @@ impl MetalModel {
         let (kc, vc, out) = (l.k_cache.at(0), l.v_cache.at(0), s.a.at(0));
         if matrix {
             let key = ("attn_mat", [c.head_dim as i32 / 8, 0, 0]);
-            p.groups(key, &a, &[s.qh.at(0), kc, vc, out], &[1024, 512, 256], c.n_heads, b.div_ceil(8), 32);
+            p.groups(key, &a, &[s.qh.at(0), kc, vc, out], &[ATTN_MAT_BYTES], c.n_heads, b.div_ceil(32), 128);
         } else {
             let mem = (32 + 16 * c.head_dim) * 4;
-            p.groups(("attn_vec", [0; 3]), &a, &[s.q.at(0), kc, vc, out], &[mem], c.n_heads, b, 512);
+            p.groups((attn_vec(c.head_dim).unwrap(), [0; 3]), &a, &[s.q.at(0), kc, vc, out], &[mem], c.n_heads, b, 512);
         }
         p.barrier();
         l.o.mul(p, l.o.at, out, s.t.at(0), b);
@@ -1099,7 +1121,7 @@ mod tests {
     fn both_attention_kernels_match_the_cpu() {
         let Ok(gpu) = Gpu::new() else { return eprintln!("skipped: no supported GPU") };
         let (heads, kv, cap, pos0, b) = (6usize, 2usize, 128usize, 37usize, 21usize);
-        for hd in [64usize, 80, 128] {
+        for hd in [32usize, 64, 96, 128, 192, 256] {
             let mut seed = 77 + hd as u64;
             let mut half = |n: usize| {
                 let f: Vec<f32> = (0..n).map(|_| pseudo_rng(&mut seed)).collect();
@@ -1126,9 +1148,9 @@ mod tests {
             };
             let (y1, y2) = (gpu.alloc(q.len() * 4).unwrap(), gpu.alloc(q.len() * 4).unwrap());
             let p = gpu.begin();
-            p.groups(("attn_vec", [0; 3]), &a, &[qb.at(0), kb.at(0), vb.at(0), y1.at(0)], &[(32 + 16 * hd) * 4], heads, b, 512);
+            p.groups((attn_vec(hd).unwrap(), [0; 3]), &a, &[qb.at(0), kb.at(0), vb.at(0), y1.at(0)], &[(32 + 16 * hd) * 4], heads, b, 512);
             let key = ("attn_mat", [hd as i32 / 8, 0, 0]);
-            p.groups(key, &a, &[qh.at(0), kb.at(0), vb.at(0), y2.at(0)], &[1024, 512, 256], heads, b.div_ceil(8), 32);
+            p.groups(key, &a, &[qh.at(0), kb.at(0), vb.at(0), y2.at(0)], &[ATTN_MAT_BYTES], heads, b.div_ceil(32), 128);
             p.finish().unwrap();
             let (mut want, mut scores) = (vec![0.0f32; hd], vec![0.0f32; cap]);
             for i in 0..b * heads {
@@ -1143,6 +1165,41 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// `cargo test --release mv_bandwidth -- --ignored --nocapture`, on an idle machine.
+    #[test]
+    #[ignore = "measures speed"]
+    fn mv_bandwidth() {
+        let gpu = Gpu::new().unwrap();
+        let k = 2048usize;
+        let xb = gpu.alloc(k * 4 * 512).unwrap();
+        xb.slice::<f32>().fill(0.5);
+        for ty in TYPES {
+            let rb = ty.row_bytes(k);
+            let n = (200 << 20) / rb / 64 * 64;
+            let wb = gpu.alloc(n * rb).unwrap();
+            wb.slice::<u8>().fill(0x11);
+            let m = Mat { at: wb.at(0), f: format_of(ty).unwrap(), n, k, row_bytes: rb };
+            let mut line = format!("{:6}", ty.name());
+            for b in [1usize, 2, 4, 8, 16, 512] {
+                // The large batch only takes a slice of the rows.
+                let m = if b == 512 { Mat { n: n / 256 * 2, ..m } } else { m };
+                let y = gpu.alloc(m.n * b * 4).unwrap();
+                let mut best = f64::MAX;
+                for _ in 0..4 {
+                    let p = gpu.begin();
+                    m.mul(&p, m.at, xb.at(0), y.at(0), b);
+                    let cb = msg![Id; p.cb, "retain"];
+                    p.finish().unwrap();
+                    best = best.min(msg![f64; cb, "GPUEndTime"] - msg![f64; cb, "GPUStartTime"]);
+                    unsafe { objc_release(cb) };
+                }
+                let gmac = (m.n * k * b) as f64 / best / 1e9;
+                line += &format!(" | b={b}: {:6.1} GB/s {gmac:6.0} Gmac/s", (m.n * rb) as f64 / best / 1e9);
+            }
+            println!("{line}");
         }
     }
 }

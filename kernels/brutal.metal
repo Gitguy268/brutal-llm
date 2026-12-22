@@ -1,6 +1,6 @@
 // Metal kernels for brutal-llm, compiled at startup by src/metal.rs.
 //
-// `mv` multiplies a quantized matrix with up to 16 vectors while reading the weights once. Every
+// `mv` multiplies a quantized matrix with up to 8 vectors while reading the weights once. Every
 // vector goes through the same operations in the same order whatever the batch size, so a token
 // verified in a batch gets bit-identical logits to a token decoded alone. That is what makes
 // speculative decoding lossless here, and why this file is compiled with safe math.
@@ -14,12 +14,18 @@ constant int FC_B [[function_constant(1)]];
 constant int FC_C [[function_constant(2)]];
 
 // ---------------------------------------------------------------------------------------------
-// Weight formats. load(block, i) returns weights 8*i .. 8*i+7 of a block as s*q + m.
+// Weight formats.
+//   load(block, i)     weights 8*i .. 8*i+7 as bytes q, for `mm`, which needs them in order.
+//   scale(block, i)    their (s, m): the weight is s*q + m. The same for i and i+1 when i is even.
+//   value(bytes)       four of them as numbers.
+//   unit(block, u, w)  the 16 weights that share one thread's bytes, for `mv`, so that no loaded
+//                      bit is wasted; they sit at the four places pos(u), four in a row each.
 // ---------------------------------------------------------------------------------------------
 struct W8 {
-    float4 a, b;
-    float s, m;
+    uint a, b; // four bytes each
 };
+
+constant constexpr uint LOW4 = 0x0F0F0F0F;
 
 // GGUF blocks are only 2-byte aligned for some formats.
 inline uint ld4(device const uchar * p) {
@@ -30,18 +36,51 @@ inline float hf(device const uchar * p) { return float(*(device const half *) p)
 
 // 6-bit scale and min of 32-weight group j in Q4_K and Q5_K.
 inline float2 k4_scale(device const uchar * s, uint j) {
-    return j < 4 ? float2(s[j] & 63, s[j + 4] & 63)
-                 : float2((s[j + 4] & 15) | ((s[j - 4] & 0xC0) >> 2), (s[j + 4] >> 4) | ((s[j] & 0xC0) >> 2));
+    const uint a = ld4(s), b = ld4(s + 4), c = ld4(s + 8), sh = 8 * (j & 3);
+    const uint2 lo = (uint2(a, b) >> sh) & 63;
+    const uint2 hi = ((uint2(c, c >> 4) >> sh) & 15) | ((uint2(a, b) >> (sh + 2)) & 48);
+    return float2(select(hi, lo, j < 4));
+}
+
+// Places of a unit in 256-weight blocks: groups of 32 (Q2_K, Q3_K, Q6_K) or pairs of groups.
+inline int4 pos_columns(uint u) { return int(128 * (u / 8) + 4 * (u % 8)) + int4(0, 32, 64, 96); }
+inline int4 pos_pairs(uint u) { return int(64 * (u / 4) + 8 * (u % 4)) + int4(0, 4, 32, 36); }
+// ... and in 32-weight blocks.
+inline int4 pos_nibbles(uint u) { return int(8 * u) + int4(0, 4, 16, 20); }
+inline int4 pos_run(uint u) { return int(16 * u) + int4(0, 4, 8, 12); }
+
+// Bytes e, 2+e, 4+e and 6+e of eight.
+inline uint4 every_other(uint2 v, uint e) { return (uint4(v.x, v.x >> 16, v.y, v.y >> 16) >> (8 * e)) & 255; }
+
+// (scale, scale, min, min) of groups 2*j and 2*j+1 in Q4_K and Q5_K.
+inline float4 k4_pair(device const uchar * s, uint j) {
+    const uint a = ld4(s), b = ld4(s + 4), c = ld4(s + 8);
+    uint sc = j < 2 ? a & 0x3F3F3F3F : (c & LOW4) | ((a >> 2) & 0x30303030);
+    uint mn = j < 2 ? b & 0x3F3F3F3F : ((c >> 4) & LOW4) | ((b >> 2) & 0x30303030);
+    sc >>= 16 * (j & 1);
+    mn >>= 16 * (j & 1);
+    return float4(sc & 255, (sc >> 8) & 255, mn & 255, (mn >> 8) & 255);
 }
 
 struct Q4K {
     static constant constexpr int BS = 256, BYTES = 144;
     static W8 load(device const uchar * p, uint t) {
         const uint j = t / 4;
-        const float2 sm = k4_scale(p + 4, j);
         device const uchar * q = p + 16 + 32 * (j / 2) + 8 * (t % 4);
         const uint sh = 4 * (j & 1);
-        return { u4((ld4(q) >> sh) & 0x0F0F0F0F), u4((ld4(q + 4) >> sh) & 0x0F0F0F0F), hf(p) * sm.x, -hf(p + 2) * sm.y };
+        return { (ld4(q) >> sh) & LOW4, (ld4(q + 4) >> sh) & LOW4 };
+    }
+    static float2 scale(device const uchar * p, uint t) { return k4_scale(p + 4, t / 4) * float2(hf(p), -hf(p + 2)); }
+    static half4 value(uint q) { return half4(as_type<uchar4>(q)); }
+    static int4 pos(uint u) { return pos_pairs(u); }
+    static void unit(device const uchar * p, uint u, thread float4 * w) {
+        const float2 d = float2(*(device const half2 *) p);
+        const float4 k = k4_pair(p + 4, u / 4) * float4(d.x, d.x, -d.y, -d.y);
+        const uint2 q = *(device const uint2 *) (p + 16 + 8 * u);
+        w[0] = fma(u4(q.x & LOW4), k.x, k.z);
+        w[1] = fma(u4(q.y & LOW4), k.x, k.z);
+        w[2] = fma(u4((q.x >> 4) & LOW4), k.y, k.w);
+        w[3] = fma(u4((q.y >> 4) & LOW4), k.y, k.w);
     }
 };
 
@@ -49,13 +88,26 @@ struct Q5K {
     static constant constexpr int BS = 256, BYTES = 176;
     static W8 load(device const uchar * p, uint t) {
         const uint j = t / 4, i = 8 * (t % 4);
-        const float2 sm = k4_scale(p + 4, j);
         device const uchar * h = p + 16 + i;
         device const uchar * q = p + 48 + 32 * (j / 2) + i;
         const uint sh = 4 * (j & 1);
-        const uint a = ((ld4(q) >> sh) & 0x0F0F0F0F) | (((ld4(h) >> j) & 0x01010101) << 4);
-        const uint b = ((ld4(q + 4) >> sh) & 0x0F0F0F0F) | (((ld4(h + 4) >> j) & 0x01010101) << 4);
-        return { u4(a), u4(b), hf(p) * sm.x, -hf(p + 2) * sm.y };
+        const uint a = ((ld4(q) >> sh) & LOW4) | (((ld4(h) >> j) & 0x01010101) << 4);
+        const uint b = ((ld4(q + 4) >> sh) & LOW4) | (((ld4(h + 4) >> j) & 0x01010101) << 4);
+        return { a, b };
+    }
+    static float2 scale(device const uchar * p, uint t) { return k4_scale(p + 4, t / 4) * float2(hf(p), -hf(p + 2)); }
+    static half4 value(uint q) { return half4(as_type<uchar4>(q)); }
+    static int4 pos(uint u) { return pos_pairs(u); }
+    static void unit(device const uchar * p, uint u, thread float4 * w) {
+        const float2 d = float2(*(device const half2 *) p);
+        const float4 k = k4_pair(p + 4, u / 4) * float4(d.x, d.x, -d.y, -d.y);
+        const uint2 q = *(device const uint2 *) (p + 48 + 8 * u);
+        const uint2 h = *(device const uint2 *) (p + 16 + 8 * (u % 4)) >> (2 * (u / 4));
+        const uint2 a = (q & LOW4) | ((h & 0x01010101) << 4), b = ((q >> 4) & LOW4) | (((h >> 1) & 0x01010101) << 4);
+        w[0] = fma(u4(a.x), k.x, k.z);
+        w[1] = fma(u4(a.y), k.x, k.z);
+        w[2] = fma(u4(b.x), k.y, k.w);
+        w[3] = fma(u4(b.y), k.y, k.w);
     }
 };
 
@@ -66,10 +118,24 @@ struct Q6K {
         device const uchar * q = p + 64 * half_ + 32 * (g & 1) + i;
         device const uchar * h = p + 128 + 32 * half_ + i;
         const uint sh = 4 * (g >> 1), hs = 2 * g;
-        const uint a = ((ld4(q) >> sh) & 0x0F0F0F0F) | (((ld4(h) >> hs) & 0x03030303) << 4);
-        const uint b = ((ld4(q + 4) >> sh) & 0x0F0F0F0F) | (((ld4(h + 4) >> hs) & 0x03030303) << 4);
-        const float s = hf(p + 208) * float(((device const char *) (p + 192))[t / 2]);
-        return { u4(a), u4(b), s, -32.0f * s };
+        const uint a = ((ld4(q) >> sh) & LOW4) | (((ld4(h) >> hs) & 0x03030303) << 4);
+        const uint b = ((ld4(q + 4) >> sh) & LOW4) | (((ld4(h + 4) >> hs) & 0x03030303) << 4);
+        return { a, b };
+    }
+    static float2 scale(device const uchar * p, uint t) {
+        return hf(p + 208) * float(((device const char *) (p + 192))[t / 2]) * float2(1.0f, -32.0f);
+    }
+    static half4 value(uint q) { return half4(as_type<uchar4>(q)); }
+    static int4 pos(uint u) { return pos_columns(u); }
+    static void unit(device const uchar * p, uint u, thread float4 * w) {
+        const uint half_ = u / 8, c = u % 8;
+        const uint q0 = ld4(p + 64 * half_ + 4 * c), q1 = ld4(p + 64 * half_ + 32 + 4 * c), h = ld4(p + 128 + 32 * half_ + 4 * c);
+        const uint2 sc = uint2(ld4(p + 192 + 8 * half_), ld4(p + 196 + 8 * half_));
+        const float4 s = float4(int4(every_other(sc, c / 4) << 24) >> 24) * hf(p + 208);
+        w[0] = (u4((q0 & LOW4) | ((h << 4) & 0x30303030)) - 32.0f) * s.x;
+        w[1] = (u4((q1 & LOW4) | ((h << 2) & 0x30303030)) - 32.0f) * s.y;
+        w[2] = (u4(((q0 >> 4) & LOW4) | (h & 0x30303030)) - 32.0f) * s.z;
+        w[3] = (u4(((q1 >> 4) & LOW4) | ((h >> 2) & 0x30303030)) - 32.0f) * s.w;
     }
 };
 
@@ -77,28 +143,54 @@ struct Q2K {
     static constant constexpr int BS = 256, BYTES = 84;
     static W8 load(device const uchar * p, uint t) {
         const uint j = t / 4;
-        const uchar sc = p[t / 2];
         device const uchar * q = p + 16 + 32 * (j / 4) + 8 * (t % 4);
         const uint sh = 2 * (j % 4);
-        return { u4((ld4(q) >> sh) & 0x03030303), u4((ld4(q + 4) >> sh) & 0x03030303),
-                 hf(p + 80) * float(sc & 15), -hf(p + 82) * float(sc >> 4) };
+        return { (ld4(q) >> sh) & 0x03030303, (ld4(q + 4) >> sh) & 0x03030303 };
+    }
+    static float2 scale(device const uchar * p, uint t) {
+        const uchar sc = p[t / 2];
+        return float2(sc & 15, sc >> 4) * float2(hf(p + 80), -hf(p + 82));
+    }
+    static half4 value(uint q) { return half4(as_type<uchar4>(q)); }
+    static int4 pos(uint u) { return pos_columns(u); }
+    static void unit(device const uchar * p, uint u, thread float4 * w) {
+        const uint q = ld4(p + 16 + 4 * u);
+        const float2 d = float2(*(device const half2 *) (p + 80));
+        const uint4 sc = every_other(*(device const uint2 *) (p + 8 * (u / 8)), (u % 8) / 4);
+        const float4 s = float4(sc & 15) * d.x, m = float4(sc >> 4) * -d.y;
+        for (int g = 0; g < 4; g++) w[g] = fma(u4((q >> (2 * g)) & 0x03030303), s[g], m[g]);
     }
 };
 
 struct Q3K {
     static constant constexpr int BS = 256, BYTES = 110;
     static W8 load(device const uchar * p, uint t) {
-        const uint j = t / 4, i = 8 * (t % 4), k = t / 2;
+        const uint j = t / 4, i = 8 * (t % 4);
         device const uchar * q = p + 32 + 32 * (j / 4) + i;
         device const uchar * h = p + i;
         const uint sh = 2 * (j % 4);
         const uint a = ((ld4(q) >> sh) & 0x03030303) | (((ld4(h) >> j) & 0x01010101) << 2);
         const uint b = ((ld4(q + 4) >> sh) & 0x03030303) | (((ld4(h + 4) >> j) & 0x01010101) << 2);
+        return { a, b };
+    }
+    static float2 scale(device const uchar * p, uint t) {
+        const uint k = t / 2;
         device const uchar * sc = p + 96;
         const int lo = k < 8 ? (sc[k] & 15) : (sc[k - 8] >> 4);
         const int hi = (sc[8 + k % 4] >> (2 * (k / 4))) & 3;
-        const float s = hf(p + 108) * float((lo | (hi << 4)) - 32);
-        return { u4(a), u4(b), s, -4.0f * s };
+        return hf(p + 108) * float((lo | (hi << 4)) - 32) * float2(1.0f, -4.0f);
+    }
+    static half4 value(uint q) { return half4(as_type<uchar4>(q)); }
+    static int4 pos(uint u) { return pos_columns(u); }
+    static void unit(device const uchar * p, uint u, thread float4 * w) {
+        const uint half_ = u / 8, c = u % 8, e = c / 4;
+        const uint q = ld4(p + 32 + 4 * u), h = ld4(p + 4 * c) >> (4 * half_);
+        const uint2 lo = (uint2(ld4(p + 96), ld4(p + 100)) >> (4 * half_)) & LOW4;
+        const uint4 hi = (uint4(ld4(p + 104)) >> (4 * half_ + 8 * e + uint4(0, 16, 2, 18))) & 3;
+        const float4 s = float4(int4(every_other(lo, e) | (hi << 4)) - 32) * hf(p + 108);
+        for (int g = 0; g < 4; g++) {
+            w[g] = (u4(((q >> (2 * g)) & 0x03030303) | (((h >> g) & 0x01010101) << 2)) - 4.0f) * s[g];
+        }
     }
 };
 
@@ -106,7 +198,15 @@ struct Q8_0 {
     static constant constexpr int BS = 32, BYTES = 34;
     static W8 load(device const uchar * p, uint t) {
         device const uchar * q = p + 2 + 8 * t;
-        return { float4(as_type<char4>(ld4(q))), float4(as_type<char4>(ld4(q + 4))), hf(p), 0.0f };
+        return { ld4(q), ld4(q + 4) };
+    }
+    static float2 scale(device const uchar * p, uint) { return float2(hf(p), 0.0f); }
+    static half4 value(uint q) { return half4(as_type<char4>(q)); }
+    static int4 pos(uint u) { return pos_run(u); }
+    static void unit(device const uchar * p, uint u, thread float4 * w) {
+        const float d = hf(p);
+        device const packed_char4 * q = (device const packed_char4 *) (p + 2 + 16 * u);
+        for (int g = 0; g < 4; g++) w[g] = float4(char4(q[g])) * d;
     }
 };
 
@@ -115,8 +215,18 @@ struct Q4_0 {
     static W8 load(device const uchar * p, uint t) {
         device const uchar * q = p + 2 + 8 * (t & 1);
         const uint sh = 4 * (t >> 1);
-        const float d = hf(p);
-        return { u4((ld4(q) >> sh) & 0x0F0F0F0F), u4((ld4(q + 4) >> sh) & 0x0F0F0F0F), d, -8.0f * d };
+        return { (ld4(q) >> sh) & LOW4, (ld4(q + 4) >> sh) & LOW4 };
+    }
+    static float2 scale(device const uchar * p, uint) { return hf(p) * float2(1.0f, -8.0f); }
+    static half4 value(uint q) { return half4(as_type<uchar4>(q)); }
+    static int4 pos(uint u) { return pos_nibbles(u); }
+    static void unit(device const uchar * p, uint u, thread float4 * w) {
+        const float s = hf(p), m = -8.0f * s;
+        const uint a = ld4(p + 2 + 8 * u), b = ld4(p + 6 + 8 * u);
+        w[0] = fma(u4(a & LOW4), s, m);
+        w[1] = fma(u4(b & LOW4), s, m);
+        w[2] = fma(u4((a >> 4) & LOW4), s, m);
+        w[3] = fma(u4((b >> 4) & LOW4), s, m);
     }
 };
 
@@ -125,21 +235,42 @@ struct Q4_1 {
     static W8 load(device const uchar * p, uint t) {
         device const uchar * q = p + 4 + 8 * (t & 1);
         const uint sh = 4 * (t >> 1);
-        return { u4((ld4(q) >> sh) & 0x0F0F0F0F), u4((ld4(q + 4) >> sh) & 0x0F0F0F0F), hf(p), hf(p + 2) };
+        return { (ld4(q) >> sh) & LOW4, (ld4(q + 4) >> sh) & LOW4 };
+    }
+    static float2 scale(device const uchar * p, uint) { return float2(hf(p), hf(p + 2)); }
+    static half4 value(uint q) { return half4(as_type<uchar4>(q)); }
+    static int4 pos(uint u) { return pos_nibbles(u); }
+    static void unit(device const uchar * p, uint u, thread float4 * w) {
+        const float s = hf(p), m = hf(p + 2);
+        const uint a = ld4(p + 4 + 8 * u), b = ld4(p + 8 + 8 * u);
+        w[0] = fma(u4(a & LOW4), s, m);
+        w[1] = fma(u4(b & LOW4), s, m);
+        w[2] = fma(u4((a >> 4) & LOW4), s, m);
+        w[3] = fma(u4((b >> 4) & LOW4), s, m);
     }
 };
 
-// Fifth bits of weights 8*t .. 8*t+7, taken from the 32-bit mask in qh.
-inline float4 bits16(uchar h, uint at) { return float4((uint4(h) >> (at + uint4(0, 1, 2, 3))) & 1) * 16.0f; }
+// The low four bits of h as the fifth bit of four bytes.
+inline uint bit4(uint h) { return ((h & 1) << 4) | ((h & 2) << 11) | ((h & 4) << 18) | ((h & 8) << 25); }
 
 struct Q5_0 {
     static constant constexpr int BS = 32, BYTES = 22;
     static W8 load(device const uchar * p, uint t) {
         device const uchar * q = p + 6 + 8 * (t & 1);
         const uint sh = 4 * (t >> 1);
-        const float d = hf(p);
-        return { u4((ld4(q) >> sh) & 0x0F0F0F0F) + bits16(p[2 + t], 0),
-                 u4((ld4(q + 4) >> sh) & 0x0F0F0F0F) + bits16(p[2 + t], 4), d, -16.0f * d };
+        return { ((ld4(q) >> sh) & LOW4) | bit4(p[2 + t]), ((ld4(q + 4) >> sh) & LOW4) | bit4(p[2 + t] >> 4) };
+    }
+    static float2 scale(device const uchar * p, uint) { return hf(p) * float2(1.0f, -16.0f); }
+    static half4 value(uint q) { return half4(as_type<uchar4>(q)); }
+    static int4 pos(uint u) { return pos_nibbles(u); }
+    static void unit(device const uchar * p, uint u, thread float4 * w) {
+        const float s = hf(p), m = -16.0f * s;
+        const uint a = ld4(p + 6 + 8 * u), b = ld4(p + 10 + 8 * u);
+        const uchar h = p[2 + u], g = p[4 + u];
+        w[0] = fma(u4((a & LOW4) | bit4(h)), s, m);
+        w[1] = fma(u4((b & LOW4) | bit4(h >> 4)), s, m);
+        w[2] = fma(u4(((a >> 4) & LOW4) | bit4(g)), s, m);
+        w[3] = fma(u4(((b >> 4) & LOW4) | bit4(g >> 4)), s, m);
     }
 };
 
@@ -148,29 +279,42 @@ struct Q5_1 {
     static W8 load(device const uchar * p, uint t) {
         device const uchar * q = p + 8 + 8 * (t & 1);
         const uint sh = 4 * (t >> 1);
-        return { u4((ld4(q) >> sh) & 0x0F0F0F0F) + bits16(p[4 + t], 0),
-                 u4((ld4(q + 4) >> sh) & 0x0F0F0F0F) + bits16(p[4 + t], 4), hf(p), hf(p + 2) };
+        return { ((ld4(q) >> sh) & LOW4) | bit4(p[4 + t]), ((ld4(q + 4) >> sh) & LOW4) | bit4(p[4 + t] >> 4) };
+    }
+    static float2 scale(device const uchar * p, uint) { return float2(hf(p), hf(p + 2)); }
+    static half4 value(uint q) { return half4(as_type<uchar4>(q)); }
+    static int4 pos(uint u) { return pos_nibbles(u); }
+    static void unit(device const uchar * p, uint u, thread float4 * w) {
+        const float s = hf(p), m = hf(p + 2);
+        const uint a = ld4(p + 8 + 8 * u), b = ld4(p + 12 + 8 * u);
+        const uchar h = p[4 + u], g = p[6 + u];
+        w[0] = fma(u4((a & LOW4) | bit4(h)), s, m);
+        w[1] = fma(u4((b & LOW4) | bit4(h >> 4)), s, m);
+        w[2] = fma(u4(((a >> 4) & LOW4) | bit4(g)), s, m);
+        w[3] = fma(u4(((b >> 4) & LOW4) | bit4(g >> 4)), s, m);
     }
 };
 
 struct F16 {
     static constant constexpr int BS = 32, BYTES = 64;
-    static W8 load(device const uchar * p, uint t) {
-        device const packed_half4 * h = (device const packed_half4 *) (p + 16 * t);
-        return { float4(half4(h[0])), float4(half4(h[1])), 1.0f, 0.0f };
+    static int4 pos(uint u) { return pos_run(u); }
+    static void unit(device const uchar * p, uint u, thread float4 * w) {
+        device const packed_half4 * h = (device const packed_half4 *) (p + 32 * u);
+        for (int g = 0; g < 4; g++) w[g] = float4(half4(h[g]));
     }
 };
 
 struct F32 {
     static constant constexpr int BS = 32, BYTES = 128;
-    static W8 load(device const uchar * p, uint t) {
-        device const packed_float4 * h = (device const packed_float4 *) (p + 32 * t);
-        return { float4(h[0]), float4(h[1]), 1.0f, 0.0f };
+    static int4 pos(uint u) { return pos_run(u); }
+    static void unit(device const uchar * p, uint u, thread float4 * w) {
+        device const packed_float4 * h = (device const packed_float4 *) (p + 64 * u);
+        for (int g = 0; g < 4; g++) w[g] = float4(h[g]);
     }
 };
 
 // ---------------------------------------------------------------------------------------------
-// Matrix times 1..16 vectors
+// Matrix times 1..8 vectors
 // ---------------------------------------------------------------------------------------------
 struct MulArgs {
     int n;         // rows of W, outputs per vector
@@ -179,35 +323,34 @@ struct MulArgs {
     int row_bytes;
 };
 
+constant constexpr int MV_SG = 4; // simdgroups per threadgroup
 constant constexpr int MV_ROWS = 4; // weight rows per simdgroup
-constant constexpr int MV_SG = 4;   // simdgroups per threadgroup
 
 template <typename Q>
 inline void mv_core(constant MulArgs & a, const int nb, device const uchar * w, device const float * x, device float * y,
                     const int row0, const uint t) {
-    float acc[MV_ROWS][16];
+    float acc[MV_ROWS][8];
     for (int r = 0; r < MV_ROWS; r++) {
         for (int b = 0; b < nb; b++) acc[r][b] = 0.0f;
     }
-    // One 256-weight block keeps all 32 threads busy; 32-weight blocks are taken eight at a time.
-    constexpr bool super = Q::BS == 256;
-    const uint sub = super ? t : t % 4;
+    constexpr uint units = Q::BS / 16;
+    const uint u = t % units;
+    const int4 pos = Q::pos(u);
     const int blocks = a.k / Q::BS;
-    const int last = a.n - 1;
-    for (int ib = super ? 0 : int(t / 4); ib < blocks; ib += super ? 1 : 8) {
-        float4 ya[16], yb[16];
-        float sy[16];
-        const int at = ib * Q::BS + 8 * int(sub);
+    device const uchar * wr[MV_ROWS];
+    for (int r = 0; r < MV_ROWS; r++) wr[r] = w + long(min(row0 + r, a.n - 1)) * a.row_bytes;
+
+    for (int ib = int(t / units); ib < blocks; ib += 32 / units) {
+        float4 q[MV_ROWS][4];
+        for (int r = 0; r < MV_ROWS; r++) Q::unit(wr[r] + ib * Q::BYTES, u, q[r]);
         for (int b = 0; b < nb; b++) {
-            device const float4 * v = (device const float4 *) (x + b * a.k + at);
-            ya[b] = v[0];
-            yb[b] = v[1];
-            sy[b] = dot(ya[b] + yb[b], float4(1.0f));
-        }
-        for (int r = 0; r < MV_ROWS; r++) {
-            const W8 q = Q::load(w + long(min(row0 + r, last)) * a.row_bytes + ib * Q::BYTES, sub);
-            for (int b = 0; b < nb; b++) {
-                acc[r][b] = fma(q.s, dot(q.a, ya[b]) + dot(q.b, yb[b]), fma(q.m, sy[b], acc[r][b]));
+            device const float * v = x + b * a.k + ib * Q::BS;
+            float4 yv[4];
+            for (int g = 0; g < 4; g++) yv[g] = *(device const float4 *) (v + pos[g]);
+            for (int r = 0; r < MV_ROWS; r++) {
+                // Safe math does not fuse `dot`, so the products are fused by hand, four wide.
+                const float4 v = fma(q[r][3], yv[3], fma(q[r][2], yv[2], fma(q[r][1], yv[1], q[r][0] * yv[0])));
+                acc[r][b] += (v.x + v.y) + (v.z + v.w);
             }
         }
     }
@@ -241,6 +384,25 @@ kernel void mv_id(constant MulArgs & a [[buffer(0)]], device const uchar * w [[b
 // ---------------------------------------------------------------------------------------------
 // Matrix times many vectors, in 64x32 output tiles of 8x8 simdgroup matrices
 // ---------------------------------------------------------------------------------------------
+// Sixteen consecutive weights from 8*t on, t even.
+template <typename Q>
+inline void run(device const uchar * p, uint t, thread half4 * v) {
+    const half2 s = half2(Q::scale(p, t));
+    const W8 q0 = Q::load(p, t), q1 = Q::load(p, t + 1);
+    v[0] = Q::value(q0.a) * s.x + s.y;
+    v[1] = Q::value(q0.b) * s.x + s.y;
+    v[2] = Q::value(q1.a) * s.x + s.y;
+    v[3] = Q::value(q1.b) * s.x + s.y;
+}
+template <>
+inline void run<F16>(device const uchar * p, uint t, thread half4 * v) {
+    for (int g = 0; g < 4; g++) v[g] = half4(((device const packed_half4 *) (p + 16 * t))[g]);
+}
+template <>
+inline void run<F32>(device const uchar * p, uint t, thread half4 * v) {
+    for (int g = 0; g < 4; g++) v[g] = half4(float4(((device const packed_float4 *) (p + 32 * t))[g]));
+}
+
 template <typename Q>
 kernel void mm(constant MulArgs & a [[buffer(0)]], device const uchar * w [[buffer(1)]],
                device const float * x [[buffer(2)]], device float * y [[buffer(3)]],
@@ -263,18 +425,14 @@ kernel void mm(constant MulArgs & a [[buffer(0)]], device const uchar * w [[buff
         const int c = at + 16 * part;
         device const uchar * blk = wr + (c / Q::BS) * Q::BYTES;
         const uint sub = uint(c % Q::BS) / 8;
-        half2x4 v[2];
-        for (short i = 0; i < 2; i++) {
-            const W8 q = Q::load(blk, sub + i);
-            v[i][0] = half4(q.s * q.a + q.m);
-            v[i][1] = half4(q.s * q.b + q.m);
-        }
+        half4 v[4];
+        run<Q>(blk, sub, v);
         const float4 xa = *(device const float4 *) (xr + at);
         const float4 xb = *(device const float4 *) (xr + at + 4);
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (short i = 0; i < 16; i++) {
-            sa[64 * (8 * (2 * part + i / 8) + row / 8) + 8 * (i % 8) + row % 8] = v[i / 8][(i / 4) % 2][i % 4];
+            sa[64 * (8 * (2 * part + i / 8) + row / 8) + 8 * (i % 8) + row % 8] = v[i / 4][i % 4];
         }
         threadgroup half4 * sbv = (threadgroup half4 *) (sb + 64 * (4 * quarter + vec / 8) + 8 * (vec % 8));
         sbv[0] = half4(xa);
@@ -422,71 +580,90 @@ struct AttnArgs {
 
 constant constexpr int ATTN_SG = 16;
 
-// One query and one head per threadgroup: simdgroup s takes keys s, s+16, ... with a running
-// softmax, then the partial results are merged.
-kernel void attn_vec(constant AttnArgs & a [[buffer(0)]], device const float * q [[buffer(1)]],
-                     device const half * kc [[buffer(2)]], device const half * vc [[buffer(3)]],
-                     device float * out [[buffer(4)]], threadgroup float * tm [[threadgroup(0)]],
-                     uint2 tg [[threadgroup_position_in_grid]], uint ti [[thread_index_in_threadgroup]],
-                     uint sg [[simdgroup_index_in_threadgroup]], uint t [[thread_index_in_simdgroup]]) {
-    const int b = tg.y, h = tg.x, hd = a.hd, per = (hd + 31) / 32;
-    const long base = long(h / a.group) * a.cap * hd;
-    device const float * qv = q + (b * a.heads + h) * hd;
+inline float sum_of(float v) { return v; }
+inline float sum_of(float2 v) { return v.x + v.y; }
+inline float sum_of(float4 v) { return (v.x + v.y) + (v.z + v.w); }
+
+// One query and one head per threadgroup: simdgroup s takes keys s, s+16, ... four at a time with
+// a running softmax, then the partial results are merged. A thread owns W parts of the head, each
+// of type H (F as floats): 32 * W * elements(H) = head_dim.
+template <typename H, typename F, int W>
+kernel void attn_vec(constant AttnArgs & a [[buffer(0)]], device const F * q [[buffer(1)]],
+                     device const H * kc [[buffer(2)]], device const H * vc [[buffer(3)]],
+                     device F * out [[buffer(4)]], threadgroup float * tm [[threadgroup(0)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint t [[thread_index_in_simdgroup]]) {
+    const int b = tg.y, h = tg.x, row = 32 * W, me = t;
+    device const F * qv = q + (b * a.heads + h) * row;
+    device const H * k = kc + long(h / a.group) * a.cap * row;
+    device const H * v = vc + long(h / a.group) * a.cap * row;
     const int n = a.pos0 + b + 1;
-    float qe[8], oe[8];
-    for (int j = 0; j < per; j++) {
-        const int e = int(t) + 32 * j;
-        qe[j] = e < hd ? qv[e] * a.scale : 0.0f;
-        oe[j] = 0.0f;
+    F qe[W], oe[W];
+    for (int j = 0; j < W; j++) {
+        qe[j] = qv[me + 32 * j] * a.scale;
+        oe[j] = F(0.0f);
     }
     float mx = -1e30f, sum = 0.0f;
-    for (int i = sg; i < n; i += ATTN_SG) {
-        device const half * k = kc + base + long(i) * hd;
-        device const half * v = vc + base + long(i) * hd;
-        float s = 0.0f;
-        for (int j = 0; j < per; j++) {
-            const int e = int(t) + 32 * j;
-            if (e < hd) s += qe[j] * float(k[e]);
+    for (int i = sg; i < n; i += 4 * ATTN_SG) {
+        const int4 at = min(i + int4(0, 1, 2, 3) * ATTN_SG, n - 1) * row + me;
+        float4 s = 0.0f;
+        for (int j = 0; j < W; j++) {
+            for (int c = 0; c < 4; c++) s[c] += sum_of(qe[j] * F(k[at[c] + 32 * j]));
         }
-        s = simd_sum(s);
-        const float nm = max(mx, s);
-        const float f = exp(mx - nm), p = exp(s - nm);
+        s = select(simd_sum(s), float4(-1e30f), i + int4(0, 1, 2, 3) * ATTN_SG >= n);
+        const float nm = max(mx, max(max(s.x, s.y), max(s.z, s.w)));
+        const float f = exp(mx - nm);
+        const float4 p = exp(s - nm);
         mx = nm;
-        sum = sum * f + p;
-        for (int j = 0; j < per; j++) {
-            const int e = int(t) + 32 * j;
-            if (e < hd) oe[j] = oe[j] * f + p * float(v[e]);
+        sum = sum * f + ((p.x + p.y) + (p.z + p.w));
+        for (int j = 0; j < W; j++) {
+            F o = oe[j] * f;
+            for (int c = 0; c < 4; c++) o = fma(F(v[at[c] + 32 * j]), F(p[c]), o);
+            oe[j] = o;
         }
     }
-    threadgroup float * so = tm + 2 * ATTN_SG;
+    threadgroup F * so = (threadgroup F *) (tm + 2 * ATTN_SG);
     if (t == 0) {
         tm[sg] = mx;
         tm[ATTN_SG + sg] = sum;
     }
-    for (int j = 0; j < per; j++) {
-        const int e = int(t) + 32 * j;
-        if (e < hd) so[int(sg) * hd + e] = oe[j];
-    }
+    // Simdgroup s merges part s of the head; there are at least as many simdgroups as parts.
+    for (int j = 0; j < W; j++) so[(int(sg) * W + j) * 32 + me] = oe[j];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (int(ti) < hd) {
-        float m = -1e30f, total = 0.0f, o = 0.0f;
+    if (int(sg) < W) {
+        float m = -1e30f, total = 0.0f;
+        F o = F(0.0f);
         for (int s = 0; s < ATTN_SG; s++) m = max(m, tm[s]);
         for (int s = 0; s < ATTN_SG; s++) {
             const float f = exp(tm[s] - m);
             total += tm[ATTN_SG + s] * f;
-            o += so[s * hd + int(ti)] * f;
+            o += so[(s * W + int(sg)) * 32 + me] * f;
         }
-        out[(b * a.heads + h) * hd + int(ti)] = o / total;
+        out[(b * a.heads + h) * row + int(sg) * 32 + me] = o / total;
     }
 }
+#define ATTN(NAME, H, F, W) template [[host_name(NAME)]] kernel decltype(attn_vec<H, F, W>) attn_vec<H, F, W>;
+ATTN("attn_vec_32", half, float, 1)
+ATTN("attn_vec_64", half2, float2, 1)
+ATTN("attn_vec_96", half, float, 3)
+ATTN("attn_vec_128", half4, float4, 1)
+ATTN("attn_vec_192", half2, float2, 3)
+ATTN("attn_vec_256", half4, float4, 2)
 
-// Eight queries of one head per simdgroup, 32 keys at a time. FC_A = head_dim / 8.
+// Eight queries of one head per simdgroup, 32 keys at a time. The simdgroups of a threadgroup work
+// on the same head, so they find its keys in the cache. FC_A = head_dim / 8.
+constant constexpr int ATTN_MAT_SG = 4;
+
 kernel void attn_mat(constant AttnArgs & a [[buffer(0)]], device const half * q [[buffer(1)]],
                      device const half * kc [[buffer(2)]], device const half * vc [[buffer(3)]],
-                     device float * out [[buffer(4)]], threadgroup float * s [[threadgroup(0)]],
-                     threadgroup half * p [[threadgroup(1)]], threadgroup float * dg [[threadgroup(2)]],
-                     uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_simdgroup]]) {
-    const int h = tg.x, b0 = int(tg.y) * 8, hd = a.hd;
+                     device float * out [[buffer(4)]], threadgroup float * tm [[threadgroup(0)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint t [[thread_index_in_simdgroup]]) {
+    const int h = tg.x, b0 = int(tg.y * ATTN_MAT_SG + sg) * 8, hd = a.hd;
+    if (b0 >= a.b) return;
+    threadgroup float * s = tm + sg * 448;                       // 8 x 32 scores
+    threadgroup half * p = (threadgroup half *) (s + 256);       // 8 x 32 probabilities
+    threadgroup float * dg = s + 384;                            // 8 x 8 diagonal
     const long base = long(h / a.group) * a.cap * hd;
     device const half * k0 = kc + base;
     device const half * v0 = vc + base;
@@ -516,7 +693,7 @@ kernel void attn_mat(constant AttnArgs & a [[buffer(0)]], device const half * q 
             }
             simdgroup_store(ms, s + 8 * j, 32);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
         bool rescale = false;
         float f[8];
         for (int r = 0; r < 8; r++) {
@@ -530,7 +707,7 @@ kernel void attn_mat(constant AttnArgs & a [[buffer(0)]], device const half * q 
             p[r * 32 + t] = half(e);
         }
         if (t < 8) dg[t * 9] = f[t];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
         if (rescale) {
             simdgroup_float8x8 md;
             simdgroup_load(md, dg, 8);
@@ -545,10 +722,10 @@ kernel void attn_mat(constant AttnArgs & a [[buffer(0)]], device const half * q 
                 simdgroup_multiply_accumulate(mo[c], mp, mv, mo[c]);
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (t < 8) dg[t * 9] = 1.0f / sum[t];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
     simdgroup_float8x8 md;
     simdgroup_load(md, dg, 8);
     for (int c = 0; c < FC_A; c++) {
