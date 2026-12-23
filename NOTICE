@@ -15,6 +15,13 @@ NeuralSplice
   Copyright 2026 Joshua Warren
   src/reflex.rs is a Rust port of its adaptive_k.zig, with the changes listed in that file.
 
+oxil
+  https://github.com/zach0028/oxil
+PicoLM
+  https://github.com/RightNow-AI/picolm
+  Ideas only, no code: several conversations in one batch and prompts restored from the SSD (oxil),
+  and a prompt cache in a file (PicoLM).
+
 llama.cpp and ggml
   https://github.com/ggml-org/llama.cpp (MIT)
   The matrix multiplication for prompts in kernels/brutal.metal follows the layout of ggml's Metal

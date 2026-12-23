@@ -19,7 +19,7 @@ NVIDIA card. brutal-llm keeps that engine and adds:
 
 - an Apple GPU backend, written in Metal
 - a CPU mode that needs no GPU driver, with NEON code for ARM
-- a server that speaks the OpenAI API
+- a server that speaks the OpenAI API, and on a Mac answers up to eight requests at once
 - drafting that tunes itself: it guesses tokens ahead only while that saves time, a method ported
   from [NeuralSplice](https://github.com/joshuaswarren/neuralsplice)
 
@@ -87,8 +87,20 @@ print(reply.choices[0].message.content)
 It has `/v1/chat/completions` and `/v1/completions`, both with streaming, plus `/v1/models` and
 `/health`. A follow-up question only processes the new part of the conversation.
 
-The server listens on 127.0.0.1 only and refuses requests from other websites. It answers one request
-at a time, and up to 16 wait in line. Tools, JSON mode and images are not supported, and a request
+On Metal the server keeps several conversations in memory and writes for all of them in the same step.
+It picks the number itself, from 1 to 8, by the memory that is free; `--slots N` sets it. An answer is
+the same whether or not others are being written. With a draft model, experts on the SSD, the CPU or
+CUDA it answers one request at a time. Up to 16 more wait in line.
+
+| Option | What it does |
+|---|---|
+| `--slots N` | Conversations to hold and answer at once |
+| `--prompt-cache DIR` | Keep conversations of 256 tokens or more on disk, so a restart does not read them again. Metal and CPU |
+
+`--prompt-cache` is off by default because it stores what people wrote, unencrypted. On macOS and Linux only your user can
+read the files. They take up to 4 GB, after which the oldest go first.
+
+The server listens on 127.0.0.1 only and refuses requests from other websites. Tools, JSON mode and images are not supported, and a request
 for tools or JSON mode gets an error.
 
 ## What runs
@@ -103,11 +115,11 @@ A file that Metal cannot handle runs on the CPU, with a message. DeepSeek, Qwen3
 
 ## Speed
 
-Measured on 22 December 2026 on a MacBook Air (Mac16,12) with an M4 and 16 GB, against llama.cpp build 13368, one
-program at a time.
+Measured on 22 and 23 December 2026 on a MacBook Air (Mac16,12) with an M4 and 16 GB, against llama.cpp
+build 13368, one program at a time.
 
 A model that does not fit: Qwen3-30B-A3B Q3_K_M, 14.7 GB, from an external USB SSD. Six unrelated
-prompts, 64 tokens each, median:
+prompts, 64 tokens each, median (v0.1.0):
 
 | | First token | Tokens per second |
 |---|---|---|
@@ -121,19 +133,39 @@ Models that fit, median of 5, without drafting:
 
 | | Reading 512 tokens | llama.cpp | Writing 128 tokens | llama.cpp |
 |---|---|---|---|---|
-| SmolLM2 135M Q4_K_M | 9227 T/s | 9641 | 387 T/s | 342 |
-| Qwen3 0.6B Q8_0 | 2505 T/s | 2722 | 133 T/s | 116 |
-| Llama 3.2 1B Q4_K_M | 1261 T/s | 1391 | 109 T/s | 111 |
-| Llama 3.2 3B Q4_K_M | 428 T/s | 454 | 44 T/s | 47 |
+| SmolLM2 135M Q4_K_M | 9401 T/s | 9629 | 381 T/s | 341 |
+| Qwen3 0.6B Q8_0 | 2559 T/s | 2694 | 131 T/s | 116 |
+| Llama 3.2 1B Q4_K_M | 1344 T/s | 1386 | 107 T/s | 112 |
+| Llama 3.2 3B Q4_K_M | 446 T/s | 449 | 44 T/s | 47 |
 
-llama.cpp reads prompts 4 to 9% faster on all four. A 30B MoE that does fit (Q2_K, 11.3 GB) wrote
-39 T/s here against 47 T/s in llama.cpp, so use llama.cpp for that case.
+Qwen3-30B-A3B Q2_K, a mixture of experts of 11.3 GB that does fit, writes 50 T/s against 46 in llama.cpp.
+Version 0.1.0 wrote 40.
+
+Several requests at once, Llama 3.2 3B, 64 tokens each, all answers together:
+
+| Requests | v0.2.0 | v0.1.0 | llama.cpp |
+|---|---|---|---|
+| 1 | 40 T/s | 40 | 45 |
+| 2 | 68 T/s | 42 | 62 |
+| 4 | 64 T/s | 43 | 91 |
+| 8 | 73 T/s | 42 | 141 |
+
+From four requests on llama.cpp is faster. It uses rounded arithmetic for larger batches, and
+brutal-llm keeps the exact one, so that an answer does not depend on who else is asking.
+
+Time to the first token on the same model, for conversations of about 1300 tokens:
+
+| | v0.2.0 | v0.1.0 | llama.cpp |
+|---|---|---|---|
+| New conversation | 3.0 s | 3.1 s | 2.9 s |
+| Back to an earlier one | 0.15 s | 3.2 s | 0.07 s |
+| Same prompt after a restart, with `--prompt-cache` | 0.07 s | - | - |
 
 <details>
 <summary>Drafting</summary>
 
 Drafting never changes greedy output on Metal: a token checked in a batch goes through exactly the same
-arithmetic as a token computed alone. `--spec auto` against `--spec none`, 200 tokens:
+arithmetic as a token computed alone. `--spec auto` against `--spec none`, 200 tokens (v0.1.0):
 
 | | Code | Story | Repeating an edited text |
 |---|---|---|---|
@@ -167,10 +199,12 @@ have not repeated.
 | What | Result |
 |---|---|
 | Metal and NEON kernels against plain reference code | Pass, all formats |
-| Five models on Metal against llama.cpp, 4 prompts each | Same greedy text 20 of 20, same top five 19 of 20; the other is a tie for fifth place |
+| The four small models above on Metal against llama.cpp, 4 prompts each | Same greedy text 16 of 16, same top five 15 of 16; the other is a tie for fifth place |
+| Qwen3-30B-A3B Q2_K on Metal against llama.cpp, 4 prompts | Same top five 4 of 4, same greedy text 2 of 4. The others part where llama.cpp's best two tokens were nearly equal (0.10 and 0.11 in log probability) |
+| Batches of different conversations on Metal | Bit-identical to each conversation alone |
 | Three models on the CPU against llama.cpp on the CPU | Same greedy text 5 of 12. The others part where llama.cpp's best two tokens were nearly equal (0.04 to 0.33 in log probability) |
 | Qwen3-30B-A3B Q2_K with a full, a 6.9 GB and a 1.5 GB cache | Identical text |
-| Server: streaming, follow-ups, bad input, disconnects, 40 requests at once | Pass on Metal, CUDA and CPU |
+| Server: streaming, follow-ups, bad input, disconnects, 40 requests at once, parallel answers equal to single ones, restart with `--prompt-cache` | Pass on Metal and CPU |
 | CUDA on a Tesla T4 | All 37 tests pass, including FerrousLLM's 22. Qwen3 0.6B writes the same text as FerrousLLM |
 
 | Not tested | |
@@ -183,6 +217,7 @@ have not repeated.
 
 - An answer from a MoE that does not fit depends on the drive. A slower one gives a slower answer.
 - The CPU backend is a fallback: Llama 3.2 1B writes 34 T/s on the M4's CPU, against 109 on its GPU.
+- With four or more requests at once llama.cpp writes faster.
 - There is no Vulkan, so AMD and Intel GPUs run the CPU backend.
 - Text only.
 
