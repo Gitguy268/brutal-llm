@@ -70,6 +70,7 @@ struct Packed {
     half4 w[4]; // w[c]: number c of every place
     float4 s, m;
     Packed() = default;
+    Packed(half4 a, half4 b, half4 c, half4 d, float4 s, float4 m) : w{a, b, c, d}, s(s), m(m) {}
     Packed(uint4 q, float4 s, float4 m) : s(s), m(m) {
         for (int c = 0; c < 4; c++)
             w[c] = SIGNED ? half4(as_type<int4>(q << (24 - 8 * c)) >> 24) : half4(int4((q >> (8 * c)) & 255) + OFFSET);
@@ -179,7 +180,16 @@ struct Q2K {
     static Unit unit(device const uchar * p, uint u) {
         const float2 d = float2(*(device const half2 *) (p + 80));
         const uint4 sc = every_other(*(device const uint2 *) (p + 8 * (u / 8)), (u % 8) / 4);
-        return { (uint4(ld4(p + 16 + 4 * u)) >> uint4(0, 2, 4, 6)) & 0x03030303, float4(sc & 15) * d.x, float4(sc >> 4) * -d.y };
+        // Converting whole numbers is slow, and here there are few multiplications to hide it. As the
+        // fraction of 1.0 the bits need no conversion, and in half precision taking the 1 off is exact.
+        #define FRACTION(v, mask) (as_type<half4>((ushort4(v) & (mask)) | ushort(0x3C00)) - 1.0h)
+        // The two bits of a place stay where they are in the byte, which saves shifts: s makes up for it.
+        const ushort2 q = *(device const ushort2 *) (p + 16 + 4 * u);
+        const ushort4 at = ushort4(0x00C, 0x030, 0x0C0, 0x300);
+        const float4 s = float4(FRACTION(sc << 6, 0x3C0)) * (16 * d.x) * float4(256, 64, 16, 4);
+        const float4 m = float4(FRACTION(sc << 2, 0x3C0)) * (-16 * d.y);
+        return { FRACTION(q.x << 2, at), FRACTION(q.x >> 6, at), FRACTION(q.y << 2, at), FRACTION(q.y >> 6, at), s, m };
+        #undef FRACTION
     }
 };
 
