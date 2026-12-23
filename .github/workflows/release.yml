@@ -15,7 +15,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nvidia-cuda-toolkit
       - run: CUDA_PATH=/usr cargo build --release
       - run: mkdir ptx && find target/release/build -name '*.ptx' -exec cp {} ptx/ \; && test "$(ls ptx | wc -l)" = 4
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ptx
           path: ptx
@@ -47,7 +47,7 @@ jobs:
           else
             tar czf out/brutal-llm-${{ matrix.name }}.tar.gz -C target/release brutal-llm -C "$PWD" README.md LICENSE NOTICE
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: brutal-llm-${{ matrix.name }}
           path: out
