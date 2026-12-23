@@ -11,6 +11,7 @@ mod gpu_ops;
 mod host;
 mod iq_tables;
 mod json;
+mod kvfile;
 #[cfg(target_os = "macos")]
 mod metal;
 mod model;
@@ -127,6 +128,8 @@ OPTIONS:
   --ram-mb <N>          Explicit RAM expert cache budget in MiB (0 = auto)
   --threads <N>         CPU worker threads for RAM experts (0 = auto)
   --port <N>            Port for `serve` (default: 8080)
+  --slots <N>           Conversations `serve` holds and answers at once (default: what fits, 1 to 8; Metal only)
+  --prompt-cache <DIR>  `serve` keeps long prompts on disk, so a restart does not read them again (up to 4 GB)
   --backend <NAME>      auto | metal | cuda | cpu (default: auto)
   --spec <MODE>         Speculative decoding: auto | none | ngram | draft | mtp | dflash2
                         (default: auto for greedy output on Metal and CPU, otherwise none)
@@ -170,6 +173,9 @@ struct CliArgs {
     cpu_only: bool,
     backend: String,
     port: u16,
+    /// 0 = what fits.
+    slots: usize,
+    prompt_cache: Option<String>,
     think: Option<bool>,
     preload: bool,
 }
@@ -217,6 +223,8 @@ fn parse_args() -> Result<CliArgs, String> {
         cpu_only: false,
         backend: "auto".to_string(),
         port: 8080,
+        slots: 0,
+        prompt_cache: None,
         think: None,
         preload: true,
     };
@@ -258,6 +266,8 @@ fn parse_args() -> Result<CliArgs, String> {
             "--runs" => { cli.runs = next(i)?.parse().map_err(|_| "bad --runs")?; i += 2; }
             "--backend" => { cli.backend = next(i)?; i += 2; }
             "--port" => { cli.port = next(i)?.parse().map_err(|_| "bad --port")?; i += 2; }
+            "--slots" => { cli.slots = next(i)?.parse().map_err(|_| "bad --slots")?; i += 2; }
+            "--prompt-cache" => { cli.prompt_cache = Some(next(i)?); i += 2; }
             "--cpu-only" => { cli.cpu_only = true; i += 1; }
             "--think" => { cli.think = Some(true); i += 1; }
             "--no-think" => { cli.think = Some(false); i += 1; }
@@ -390,11 +400,11 @@ fn open_cuda() -> Result<Backend, String> {
 }
 
 /// Metal when it is allowed and covers the model, otherwise the CPU.
-fn load_host(cli: &CliArgs, path: &str) -> Result<Box<dyn Engine>, String> {
+fn load_host(cli: &CliArgs, path: &str, slots: usize) -> Result<Box<dyn Engine>, String> {
     let model = HostModel::open(path, cli.ctx)?;
     #[cfg(target_os = "macos")]
     if !cli.cpu_only && cli.backend != "cpu" {
-        let opts = LoadOptions { max_ctx: cli.ctx, ram_cache_mb: cli.ram_mb, ..Default::default() };
+        let opts = LoadOptions { max_ctx: cli.ctx, ram_cache_mb: cli.ram_mb, slots, ..Default::default() };
         match metal::MetalModel::load(model, &opts) {
             Ok(m) => return Ok(Box::new(m)),
             Err(e) if cli.backend == "metal" => return Err(format!("Metal: {e}")),
@@ -483,10 +493,11 @@ fn run_main() -> Result<(), String> {
             }
             // The draft model goes first, so the target's memory budget accounts for it.
             let draft = match &cli.draft_model {
-                Some(path) => Some(load_host(&cli, path)?),
+                Some(path) => Some(load_host(&cli, path, 1)?),
                 None => None,
             };
-            let model = load_host(&cli, &cli.model)?;
+            let slots = if cli.cmd == "serve" && draft.is_none() { cli.slots } else { 1 };
+            let model = load_host(&cli, &cli.model, slots)?;
             // Greedy output is the same with or without drafts, so the tuned mode is the default.
             let mode = if cli.spec.is_empty() && (cli.temp <= 0.0 || cli.cmd == "serve") { SpecMode::Auto } else { spec_mode };
             return run_engine(&cli, model, draft, mode);
@@ -502,7 +513,8 @@ fn run_main() -> Result<(), String> {
             cpu_threads: cli.threads,
             max_batch: if cli.max_batch > 0 { cli.max_batch } else { 8 },
             decode_batch: if matches!(spec_mode, SpecMode::None) { 1 } else { cli.spec_k + 1 },
-            force_cpu_only: cli.cpu_only,
+            slots: 1,
+        force_cpu_only: cli.cpu_only,
             preload: cli.preload,
         };
         let mut ds = deepseek::DeepSeekModel::load(&cli.model, Arc::clone(&cuda), Arc::clone(&kernels), &t_opts)?;
@@ -702,7 +714,8 @@ fn run_main() -> Result<(), String> {
             cpu_threads: cli.threads,
             max_batch: if cli.max_batch > 0 { cli.max_batch } else { 16 },
             decode_batch: if matches!(spec_mode, SpecMode::None) { 1 } else { cli.spec_k + 1 },
-            force_cpu_only: cli.cpu_only,
+            slots: 1,
+        force_cpu_only: cli.cpu_only,
             preload: cli.preload,
         };
         let mut q35 = qwen35::Qwen35Model::load(&cli.model, Arc::clone(&cuda), Arc::clone(&kernels), &t_opts)?;
@@ -939,7 +952,8 @@ fn run_main() -> Result<(), String> {
             cpu_threads: cli.threads,
             max_batch: if cli.max_batch > 0 { cli.max_batch } else { (cli.spec_k + 2).max(8) },
             decode_batch: if matches!(spec_mode, SpecMode::None) { 1 } else { cli.spec_k + 1 },
-            force_cpu_only: cli.cpu_only,
+            slots: 1,
+        force_cpu_only: cli.cpu_only,
             preload: cli.preload,
         };
         let mut q4 = qwen4::Qwen4Model::load(
@@ -1236,6 +1250,7 @@ fn run_main() -> Result<(), String> {
             cpu_threads: cli.threads,
             max_batch: 16,
             decode_batch: 1,
+            slots: 1,
             force_cpu_only: false,
             preload: false,
         };
@@ -1252,6 +1267,7 @@ fn run_main() -> Result<(), String> {
         cpu_threads: cli.threads,
         max_batch: if cli.max_batch > 0 { cli.max_batch } else { (cli.spec_k + 2).max(16) },
         decode_batch: if matches!(spec_mode, SpecMode::None) { 1 } else { cli.spec_k + 1 },
+        slots: 1,
         force_cpu_only: cli.cpu_only,
         preload: cli.preload,
     };
@@ -1291,7 +1307,14 @@ fn run_engine(
     match cli.cmd.as_str() {
         "serve" => {
             let file = std::path::Path::new(&cli.model).file_stem().unwrap_or_default();
+            let store = match &cli.prompt_cache {
+                Some(_) if model.kv_bytes(1) == 0 => return Err("--prompt-cache works with the Metal and CPU backends".into()),
+                Some(_) if draft_model.is_some() => return Err("--prompt-cache does not work with a draft model".into()),
+                Some(dir) => Some(kvfile::Store::open(dir.as_ref(), cli.model.as_ref())?),
+                None => None,
+            };
             let settings = serve::Settings {
+                store,
                 port: cli.port,
                 model_name: file.to_string_lossy().into_owned(),
                 sampling: sampler_cfg,

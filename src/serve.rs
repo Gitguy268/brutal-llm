@@ -1,7 +1,7 @@
 //! OpenAI-compatible HTTP server on `std::net`.
 //!
-//! One generation runs at a time, on the thread that owns the model; the other requests wait in
-//! a short queue. It listens on 127.0.0.1 only and refuses requests made by foreign web pages.
+//! The thread that owns the model writes one token for every running request in turn, as many
+//! requests as the engine has slots; the others wait in a short queue. It listens on 127.0.0.1 only and refuses requests made by foreign web pages.
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -11,14 +11,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::engine::Engine;
 use crate::json::{Json, quote};
+use crate::kvfile::{MIN_TOKENS, Store};
+use crate::profiler::RunStats;
 use crate::sampler::{Sampler, SamplerConfig};
-use crate::spec::{Speculator, generate_incremental};
-use crate::tokenizer::Message;
+use crate::spec::{Speculator, chunk_len, prefill_draft, round};
+use crate::tokenizer::{Message, Tokenizer};
 
 const MAX_BODY: usize = 8 << 20;
 const MAX_HEAD: u64 = 32 << 10;
 const MAX_CONNECTIONS: usize = 64;
 const QUEUE: usize = 16;
+/// Prompt tokens read between two tokens of the other answers.
+const BUSY_CHUNK: usize = 128;
 
 pub struct Settings {
     pub port: u16,
@@ -26,6 +30,8 @@ pub struct Settings {
     /// Used where a request does not say otherwise.
     pub sampling: SamplerConfig,
     pub think: Option<bool>,
+    /// Conversations kept on disk.
+    pub store: Option<Store>,
 }
 
 /// An HTTP status and a message for the client.
@@ -51,31 +57,276 @@ enum Event {
     Done { stopped: bool, prompt: usize, cached: usize, output: usize },
 }
 
-pub fn run(set: Settings, mut model: Box<dyn Engine>, mut draft: Option<Box<dyn Engine>>, mut spec: Speculator) -> Result<(), String> {
+/// A conversation in the engine's memory.
+#[derive(Default)]
+struct Slot {
+    /// What was read and written; the engine's cache holds the first `pos()` of it.
+    history: Vec<u32>,
+    /// Turn in which it was last given to a request.
+    used: u64,
+    busy: bool,
+}
+
+/// A request that has a slot.
+struct Running {
+    slot: usize,
+    tokens: Vec<u32>,
+    /// Prompt tokens in the cache, and how many of them were there before.
+    read: usize,
+    cached: usize,
+    made: Vec<u32>,
+    max: usize,
+    sampler: Sampler,
+    out: Output,
+    reply: Sender<Event>,
+    stopped: bool,
+    done: bool,
+    /// Positions the draft model is ahead.
+    draft_offset: usize,
+}
+
+struct Server {
+    model: Box<dyn Engine>,
+    draft: Option<Box<dyn Engine>>,
+    spec: Speculator,
+    slots: Vec<Slot>,
+    running: Vec<Running>,
+    store: Option<Store>,
+    turn: u64,
+}
+
+pub fn run(mut set: Settings, model: Box<dyn Engine>, draft: Option<Box<dyn Engine>>, spec: Speculator) -> Result<(), String> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, set.port)).map_err(|e| format!("cannot listen on port {}: {e}", set.port))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let (queue, jobs) = sync_channel::<Job>(QUEUE);
-    eprintln!("[serve] {} on http://{addr}/v1", set.model_name);
+    // A draft model follows one conversation.
+    let slots = if draft.is_some() { 1 } else { model.slots() };
+    eprintln!("[serve] {} on http://{addr}/v1, {slots} at a time", set.model_name);
+    let store = set.store.take();
     let set = Arc::new(set);
     std::thread::spawn(move || accept(listener, set, queue));
+    let slots = (0..slots).map(|_| Slot::default()).collect();
+    Server { model, draft, spec, slots, running: Vec::new(), store, turn: 0 }.serve(jobs)
+}
 
-    let mut history = Vec::new();
-    for job in jobs {
-        let reply = job.reply.clone();
-        if let Err(e) = answer(job, &mut *model, draft.as_mut().map(|d| &mut **d as &mut dyn Engine), &mut spec, &mut history) {
-            // The caches may be half-written after an error.
-            history.clear();
-            if e.0 >= 500 {
-                eprintln!("[serve] {}", e.1);
-                model.reset_cache()?;
-                if let Some(d) = draft.as_mut() {
+impl Server {
+    fn serve(mut self, jobs: Receiver<Job>) -> Result<(), String> {
+        loop {
+            while self.running.len() < self.slots.len() {
+                let job = if self.running.is_empty() {
+                    match jobs.recv() {
+                        Ok(job) => job,
+                        Err(_) => return Ok(()),
+                    }
+                } else {
+                    match jobs.try_recv() {
+                        Ok(job) => job,
+                        Err(_) => break,
+                    }
+                };
+                let reply = job.reply.clone();
+                if let Err(e) = self.admit(job) {
+                    let _ = reply.send(Event::Refused(e));
+                }
+            }
+            if let Err(e) = self.step() {
+                eprintln!("[serve] {e}");
+                // The caches may be half-written after an error.
+                for r in self.running.drain(..) {
+                    let _ = r.reply.send(Event::Refused((500, e.clone())));
+                }
+                for (i, s) in self.slots.iter_mut().enumerate() {
+                    *s = Slot::default();
+                    self.model.use_slot(i);
+                    self.model.reset_cache()?;
+                }
+                if let Some(d) = self.draft.as_mut() {
                     d.reset_cache()?;
                 }
             }
-            let _ = reply.send(Event::Refused(e));
         }
     }
-    Ok(())
+
+    /// Gives the request a slot, keeping what its prompt shares with an earlier conversation.
+    fn admit(&mut self, job: Job) -> Result<(), Refusal> {
+        let model = &mut *self.model;
+        let tokens = match &job.prompt {
+            Prompt::Chat(messages, think) => model.tokenizer().encode_chat(messages, *think).map_err(|e| (400, e))?,
+            Prompt::Text(t) => model.tokenizer().encode(t, None),
+        };
+        if tokens.is_empty() {
+            return Err((400, "the prompt is empty".into()));
+        }
+        // One place for the token that is being generated.
+        let room = model.max_seq().saturating_sub(tokens.len() + 1);
+        if room == 0 {
+            return Err((400, format!("the prompt has {} tokens and the context holds {} (raise --ctx)", tokens.len(), model.max_seq())));
+        }
+
+        let mut best = None;
+        for (i, s) in self.slots.iter().enumerate().filter(|(_, s)| !s.busy) {
+            model.use_slot(i);
+            let shared = tokens.iter().zip(&s.history[..s.history.len().min(model.pos())]).take_while(|(a, b)| a == b).count();
+            // A few shared words at the start are no reason to overwrite a recent conversation.
+            let key = (if shared * 2 >= s.history.len().min(tokens.len()) { shared } else { 0 }, std::cmp::Reverse(s.used));
+            if best.is_none_or(|(k, _, _)| key > k) {
+                best = Some((key, i, shared));
+            }
+        }
+        let (_, slot, mut keep) = best.expect("a slot is free");
+        model.use_slot(slot);
+        keep = keep.min(tokens.len() - 1);
+        if !model.can_rewind() && keep < model.pos() {
+            keep = 0;
+        }
+        if self.draft.is_none()
+            && let Some((kv, n, found)) = self.store.as_mut().and_then(|s| s.find(&tokens[..tokens.len() - 1], keep, |n| model.kv_bytes(n)))
+        {
+            model.load_kv(&kv, n, found);
+            keep = found;
+        }
+        if let Some(d) = self.draft.as_mut() {
+            // A draft model with an extra thinking block in its prompt sits at other positions.
+            let aligned = d.can_rewind() && d.tokenizer().has_think_template == model.tokenizer().has_think_template;
+            keep = if aligned { keep.min(d.pos()) } else { 0 };
+            d.rollback_kv(keep);
+        }
+        let ready = if keep == 0 {
+            // Also clears recurrent state, which a rollback does not.
+            model.reset_cache().and_then(|_| self.draft.as_mut().map_or(Ok(()), |d| d.reset_cache()))
+        } else {
+            model.rollback_kv(keep);
+            Ok(())
+        };
+        ready.map_err(|e| (500, e))?;
+
+        self.turn += 1;
+        self.slots[slot] = Slot { history: tokens.clone(), used: self.turn, busy: true };
+        if self.running.is_empty() {
+            self.spec.begin_request();
+        }
+        self.running.push(Running {
+            slot,
+            tokens,
+            read: keep,
+            cached: keep,
+            made: Vec::new(),
+            max: job.max_tokens.unwrap_or(room).min(room),
+            sampler: Sampler::new(job.sampling),
+            out: Output { text: String::new(), sent: 0, pending: Vec::new(), stop: job.stop },
+            reply: job.reply,
+            stopped: false,
+            done: false,
+            draft_offset: 0,
+        });
+        Ok(())
+    }
+
+    /// Reads a piece of one waiting prompt, then writes a token for everyone past that point.
+    fn step(&mut self) -> Result<(), String> {
+        let mut stats = RunStats::default();
+        let model = &mut *self.model;
+        let writing = self.running.iter().filter(|r| r.read == r.tokens.len()).count();
+        if let Some(r) = self.running.iter_mut().find(|r| r.read < r.tokens.len()) {
+            model.use_slot(r.slot);
+            let most = if writing > 0 { model.max_batch().min(BUSY_CHUNK) } else { model.max_batch() };
+            let end = r.read + chunk_len(r.tokens.len() - r.read, most);
+            let last = end == r.tokens.len();
+            let greedy = r.sampler.greedy();
+            let (best, _) = model.forward_tokens(&r.tokens[r.read..end], false, greedy && last, &mut stats)?;
+            r.read = end;
+            if last {
+                if let Some(d) = self.draft.as_mut() {
+                    r.draft_offset = prefill_draft(&mut **d, model.tokenizer(), &r.tokens[r.cached..])?;
+                }
+                let history = &mut self.slots[r.slot].history;
+                let tok = match best {
+                    Some(t) if greedy => t,
+                    _ => r.sampler.sample(model.logits_row_mut(0), history),
+                };
+                history.push(tok);
+                r.made.push(tok);
+                r.done = !r.emit(tok, model.tokenizer()) || r.made.len() >= r.max;
+            } else if r.reply.send(Event::Text(String::new())).is_err() {
+                // The client left while its prompt was being read.
+                r.done = true;
+            }
+        }
+
+        let mut group: Vec<&mut Running> = self.running.iter_mut().filter(|r| r.read == r.tokens.len() && !r.done).collect();
+        if let [r] = &mut group[..] {
+            // Drafting only pays for one answer at a time: with more, their tokens fill the batch.
+            model.use_slot(r.slot);
+            let Running { made, max, sampler, out, reply, stopped, draft_offset, slot, .. } = &mut **r;
+            let history = &mut self.slots[*slot].history;
+            let draft = self.draft.as_mut().map(|d| &mut **d as &mut dyn Engine);
+            let mut each = |t, tok: &Tokenizer| emit(out, reply, stopped, t, tok);
+            let go = round(model, draft, *draft_offset, history, made, *max, sampler, &mut self.spec, &mut stats, &mut each)?;
+            r.done = !go || r.made.len() >= r.max;
+        } else if !group.is_empty() {
+            let next: Vec<(usize, u32)> = group.iter().map(|r| (r.slot, *r.made.last().unwrap())).collect();
+            model.forward_slots(&next, &mut stats)?;
+            for (i, r) in group.iter_mut().enumerate() {
+                let history = &mut self.slots[r.slot].history;
+                let tok = if r.sampler.greedy() { model.argmax_row(i) } else { r.sampler.sample(model.logits_row_mut(i), history) };
+                history.push(tok);
+                r.made.push(tok);
+                model.use_slot(r.slot);
+                r.done = !r.emit(tok, model.tokenizer()) || r.made.len() >= r.max || model.pos() + 2 >= model.max_seq();
+            }
+        }
+
+        let mut i = 0;
+        while i < self.running.len() {
+            if self.running[i].done {
+                let r = self.running.swap_remove(i);
+                self.finish(r);
+            } else {
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, mut r: Running) {
+        if !r.stopped {
+            let tail = r.out.rest() + &String::from_utf8_lossy(&r.out.pending);
+            if !tail.is_empty() {
+                let _ = r.reply.send(Event::Text(tail));
+            }
+        }
+        let _ = r.reply.send(Event::Done { stopped: r.stopped, prompt: r.tokens.len(), cached: r.cached, output: r.made.len() });
+        let slot = &mut self.slots[r.slot];
+        slot.busy = false;
+        self.model.use_slot(r.slot);
+        let n = slot.history.len().min(self.model.pos());
+        slot.history.truncate(n);
+        // Not for a few new words: saving copies the whole conversation.
+        if let Some(store) = &mut self.store
+            && n >= MIN_TOKENS
+            && n - r.cached >= MIN_TOKENS / 4
+            && let Some(kv) = self.model.save_kv(n)
+        {
+            store.save(&slot.history, kv);
+        }
+    }
+}
+
+impl Running {
+    fn emit(&mut self, t: u32, tok: &Tokenizer) -> bool {
+        emit(&mut self.out, &self.reply, &mut self.stopped, t, tok)
+    }
+}
+
+/// Sends a token's text. False when the answer ends here, or when the client has gone.
+fn emit(out: &mut Output, reply: &Sender<Event>, stopped: &mut bool, t: u32, tok: &Tokenizer) -> bool {
+    if tok.is_stop(t) {
+        *stopped = true;
+        return false;
+    }
+    let (text, hit) = out.push(&tok.decode_token_bytes(t));
+    *stopped = hit;
+    (text.is_empty() || reply.send(Event::Text(text)).is_ok()) && !hit
 }
 
 /// Text produced so far, cut at the first stop string.
@@ -122,67 +373,6 @@ impl Output {
         self.sent = self.text.len();
         out
     }
-}
-
-fn answer(
-    job: Job,
-    model: &mut dyn Engine,
-    mut draft: Option<&mut dyn Engine>,
-    spec: &mut Speculator,
-    history: &mut Vec<u32>,
-) -> Result<(), Refusal> {
-    let tokens = match &job.prompt {
-        Prompt::Chat(messages, think) => model.tokenizer().encode_chat(messages, *think).map_err(|e| (400, e))?,
-        Prompt::Text(t) => model.tokenizer().encode(t, None),
-    };
-    if tokens.is_empty() {
-        return Err((400, "the prompt is empty".into()));
-    }
-    // One place for the token that is being generated.
-    let room = model.max_seq().saturating_sub(tokens.len() + 1);
-    if room == 0 {
-        return Err((400, format!("the prompt has {} tokens and the context holds {} (raise --ctx)", tokens.len(), model.max_seq())));
-    }
-
-    // Keep the part of the cache this prompt shares with the previous one.
-    let mut keep = tokens.iter().zip(&history[..history.len().min(model.pos())]).take_while(|(a, b)| a == b).count();
-    keep = keep.min(tokens.len() - 1);
-    if !model.can_rewind() && keep < model.pos() {
-        keep = 0;
-    }
-    if let Some(d) = draft.as_mut() {
-        // A draft model with an extra thinking block in its prompt sits at other positions.
-        let aligned = d.can_rewind() && d.tokenizer().has_think_template == model.tokenizer().has_think_template;
-        keep = if aligned { keep.min(d.pos()) } else { 0 };
-        d.rollback_kv(keep);
-    }
-    model.rollback_kv(keep);
-    history.truncate(keep);
-
-    let max = job.max_tokens.unwrap_or(room).min(room);
-    let mut out = Output { text: String::new(), sent: 0, pending: Vec::new(), stop: job.stop };
-    let mut stopped = false;
-    let mut sampler = Sampler::new(job.sampling);
-    let reply = job.reply;
-    let (made, _) = generate_incremental(model, draft, &tokens[keep..], history, keep == 0, max, &mut sampler, spec, |t, tok| {
-        if tok.is_stop(t) {
-            stopped = true;
-            return false;
-        }
-        let (text, hit) = out.push(&tok.decode_token_bytes(t));
-        stopped = hit;
-        // A failed send means the client has gone.
-        (text.is_empty() || reply.send(Event::Text(text)).is_ok()) && !hit
-    })
-    .map_err(|e| (500, e))?;
-    if !stopped {
-        let tail = out.rest() + &String::from_utf8_lossy(&out.pending);
-        if !tail.is_empty() {
-            let _ = reply.send(Event::Text(tail));
-        }
-    }
-    let _ = reply.send(Event::Done { stopped, prompt: tokens.len(), cached: keep, output: made.len() });
-    Ok(())
 }
 
 fn accept(listener: TcpListener, set: Arc<Settings>, queue: SyncSender<Job>) {
@@ -474,6 +664,10 @@ fn respond(s: &mut TcpStream, events: &Receiver<Event>, chat: bool, stream: Stre
     loop {
         // Returning drops `events`, which makes the model stop at its next token.
         let Some(event) = next(s, events, &mut checked)? else { return Ok(()) };
+        // Only sent to find out whether the client is still there.
+        if matches!(&event, Event::Text(t) if t.is_empty()) {
+            continue;
+        }
         if stream.on && !begun && !matches!(event, Event::Refused(_)) {
             s.write_all((head(200, "text/event-stream", cors) + "Cache-Control: no-cache\r\n\r\n").as_bytes())?;
             if chat {

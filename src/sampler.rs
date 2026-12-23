@@ -32,6 +32,11 @@ impl Sampler {
         Self { cfg, rng_state: seed }
     }
 
+    /// Always the most likely token, so the backend may pick it.
+    pub fn greedy(&self) -> bool {
+        self.cfg.temperature <= 1e-6 && self.cfg.repeat_penalty <= 1.0001
+    }
+
     #[inline]
     pub fn next_f32(&mut self) -> f32 {
         // XorShift64*

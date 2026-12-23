@@ -144,6 +144,11 @@ impl HostModel {
         Ok(Self { cfg, tokenizer, emb, out_norm, out, layers, rope_factors, gguf })
     }
 
+    /// Keys and values of `n` positions, as halves.
+    pub fn kv_bytes(&self, n: usize) -> usize {
+        self.cfg.n_layers * 2 * self.cfg.n_kv_heads * self.cfg.head_dim * 2 * n
+    }
+
     pub fn is_moe(&self) -> bool {
         self.layers.iter().any(|l| matches!(l.ffn, Ffn::Moe { .. }))
     }
@@ -480,6 +485,25 @@ impl Engine for CpuModel {
     }
     fn max_batch(&self) -> usize {
         CPU_BATCH
+    }
+    fn save_kv(&self, n: usize) -> Option<Vec<u8>> {
+        let (cap, hd) = (self.m.cfg.max_seq_len, self.m.cfg.head_dim);
+        let caches = self.layers.iter().flat_map(|l| [&l.k_cache, &l.v_cache]);
+        Some(caches.flat_map(|c| c.chunks_exact(cap * hd)).flat_map(|h| &h[..n * hd]).flat_map(|v| v.to_le_bytes()).collect())
+    }
+    fn load_kv(&mut self, saved: &[u8], n: usize, keep: usize) {
+        let (cap, hd) = (self.m.cfg.max_seq_len, self.m.cfg.head_dim);
+        assert!(saved.len() == self.m.kv_bytes(n) && keep <= n && keep <= cap);
+        let caches = self.layers.iter_mut().flat_map(|l| [&mut l.k_cache, &mut l.v_cache]);
+        for (head, s) in caches.flat_map(|c| c.chunks_exact_mut(cap * hd)).zip(saved.chunks_exact(n * hd * 2)) {
+            for (o, b) in head[..keep * hd].iter_mut().zip(s.chunks_exact(2)) {
+                *o = u16::from_le_bytes([b[0], b[1]]);
+            }
+        }
+        self.pos = keep;
+    }
+    fn kv_bytes(&self, n: usize) -> usize {
+        self.m.kv_bytes(n)
     }
     fn tokenizer(&self) -> &Tokenizer {
         &self.m.tokenizer

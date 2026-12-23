@@ -35,6 +35,27 @@ pub trait Engine {
     fn can_rewind(&self) -> bool {
         true
     }
+
+    /// Conversations the engine holds at once. Every method above works on the one in use.
+    fn slots(&self) -> usize {
+        1
+    }
+    fn use_slot(&mut self, _slot: usize) {}
+    /// One more token for each of several slots; row `i` gets the logits of `next[i]`.
+    fn forward_slots(&mut self, _next: &[(usize, u32)], _stats: &mut RunStats) -> Result<(), String> {
+        Err("this backend has one slot".into())
+    }
+
+    /// Keys and values of the first `n` positions, or `None` if the backend cannot copy them.
+    fn save_kv(&self, _n: usize) -> Option<Vec<u8>> {
+        None
+    }
+    /// Takes back the first `keep` of the `n` positions that `save_kv` returned.
+    fn load_kv(&mut self, _saved: &[u8], _n: usize, _keep: usize) {}
+    /// Size of what `save_kv(n)` returns.
+    fn kv_bytes(&self, _n: usize) -> usize {
+        0
+    }
 }
 
 impl Engine for LlmModel {

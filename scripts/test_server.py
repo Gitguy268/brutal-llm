@@ -3,7 +3,8 @@
 
     python3 scripts/test_server.py target/release/brutal-llm chat-model.gguf
 """
-import http.client, json, socket, subprocess, sys, threading, time
+import contextlib, http.client, json, os, socket, subprocess, sys, tempfile, threading, time
+from concurrent.futures import ThreadPoolExecutor
 
 with socket.socket() as s:
     s.bind(("127.0.0.1", 0))
@@ -33,18 +34,57 @@ def stream(messages, **kw):
     return [json.loads(x) for x in lines[:-1]]
 
 
-def main():
-    exe, model, extra = sys.argv[1], sys.argv[2], sys.argv[3:]
-    p = subprocess.Popen([exe, "serve", "-m", model, "--port", str(PORT), *extra], stderr=subprocess.PIPE, text=True)
+@contextlib.contextmanager
+def server(*extra):
+    p = subprocess.Popen([sys.argv[1], "serve", "-m", sys.argv[2], "--port", str(PORT), *sys.argv[3:], *extra], stderr=subprocess.PIPE, text=True)
     for line in p.stderr:
         if "[serve]" in line:
             break
     threading.Thread(target=p.stderr.read, daemon=True).start()
     try:
-        run()
+        yield
     finally:
         p.terminate()
         p.wait()
+
+
+def main():
+    with server():
+        run()
+    parallel()
+    restart()
+    print("all server checks passed")
+
+
+def parallel():
+    """Requests that run together get the same text as requests that run alone."""
+    topics = ["the sea", "a mountain village", "an old clock", "the first snow"]
+    asks = [[{"role": "user", "content": f"Here is a list about {t}. " + f"{t} is number {i}. " * (20 + 9 * i) + "Write four sentences about it."}]
+            for i, t in enumerate(topics)]
+    text = lambda m: chat(m, max_tokens=60)["choices"][0]["message"]["content"]
+    with server():
+        alone = [text(m) for m in asks]
+    with server(), ThreadPoolExecutor(4) as pool:
+        together = list(pool.map(text, asks))
+    assert alone == together, "\n".join(f"{a!r}\n{b!r}" for a, b in zip(alone, together) if a != b)
+    print("4 answers written together equal the same 4 written alone")
+
+
+def restart():
+    """--prompt-cache: a new process continues where the last one stopped."""
+    ask = [{"role": "user", "content": "Remember: " + "the red box holds seven keys. " * 80 + "How many keys does the red box hold?"}]
+    with tempfile.TemporaryDirectory() as d:
+        with server("--prompt-cache", d):
+            chat(ask)
+            want = chat(ask)
+        with server("--prompt-cache", d):
+            t = time.time()
+            got = chat(ask)
+            used = got["usage"]["prompt_tokens_details"]["cached_tokens"]
+            assert used == got["usage"]["prompt_tokens"] - 1, got["usage"]
+            assert got["choices"] == want["choices"], (got, want)
+            print(f"after a restart {used} tokens came from disk")
+        assert os.name == "nt" or all(os.stat(os.path.join(d, f)).st_mode & 0o77 == 0 for f in os.listdir(d))
 
 
 def run():
@@ -80,6 +120,8 @@ def run():
     assert chat(ask, max_tokens=2)["choices"][0]["finish_reason"] == "length"
     a, b = (chat(ask, temperature=1.0, seed=7)["choices"][0]["message"]["content"] for _ in range(2))
     assert a == b, "same seed, other text"
+    many = {chat([{"role": "user", "content": "Tell me a story."}], temperature=1.5, seed=i)["choices"][0]["message"]["content"] for i in range(4)}
+    assert len(many) > 1, "temperature has no effect"
     status, text = call("POST", "/v1/completions", {"prompt": "The capital of France is", "max_tokens": 4, "temperature": 0})
     assert status == 200 and "Paris" in json.loads(text)["choices"][0]["text"], text
 
@@ -122,7 +164,6 @@ def run():
     [t.start() for t in burst]
     [t.join() for t in burst]
     assert set(codes) <= {200, 503} and codes.count(200) >= 16 and len(codes) == 40, codes
-    print("all server checks passed")
 
 
 if __name__ == "__main__":

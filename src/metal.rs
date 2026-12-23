@@ -125,21 +125,27 @@ struct Format {
     mv: &'static str,
     mv_id: &'static str,
     mm: &'static str,
+    /// Up to this many vectors, `mv` takes four weight rows per simdgroup, and with more two.
+    /// Measured with `mv_bandwidth` on an M4; the results are the same.
+    four_rows: usize,
 }
 
 fn format_of(ty: GgmlType) -> Option<Format> {
     macro_rules! f {
         ($n:literal) => {
-            Some(Format { mv: concat!("mv_", $n), mv_id: concat!("mv_id_", $n), mm: concat!("mm_", $n) })
+            f!($n, 8)
+        };
+        ($n:literal, $four:literal) => {
+            Some(Format { mv: concat!("mv_", $n), mv_id: concat!("mv_id_", $n), mm: concat!("mm_", $n), four_rows: $four })
         };
     }
     match ty {
-        GgmlType::Q2K => f!("q2k"),
+        GgmlType::Q2K => f!("q2k", 2),
         GgmlType::Q3K => f!("q3k"),
         GgmlType::Q4K => f!("q4k"),
         GgmlType::Q5K => f!("q5k"),
         GgmlType::Q6K => f!("q6k"),
-        GgmlType::Q8_0 => f!("q8_0"),
+        GgmlType::Q8_0 => f!("q8_0", 2),
         GgmlType::Q4_0 => f!("q4_0"),
         GgmlType::Q4_1 => f!("q4_1"),
         GgmlType::Q5_0 => f!("q5_0"),
@@ -313,11 +319,18 @@ struct RowArgs {
     n: i32,
     eps: f32,
 }
+/// Where a row of a batch lives in the KV cache.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Seat {
+    pos: i32,
+    /// First place of its slot, in positions.
+    base: i32,
+}
 #[repr(C)]
 struct HeadArgs {
     heads: i32,
     hd: i32,
-    pos0: i32,
     cap: i32,
     eps: f32,
 }
@@ -437,7 +450,8 @@ impl Mat {
             for at in (0..b).step_by(8) {
                 let n = (b - at).min(8);
                 let bufs = [w, At(x.0, x.1 + at * self.k * 4), At(y.0, y.1 + at * self.n * 4)];
-                p.groups((self.f.mv, [n as i32, 0, 0]), &self.args(n), &bufs, &[], self.n.div_ceil(16), 1, 128);
+                let rows = if n <= self.f.four_rows { 4 } else { 2 };
+                p.groups((self.f.mv, [n as i32, 0, rows as i32]), &self.args(n), &bufs, &[], self.n.div_ceil(4 * rows), 1, 128);
             }
         } else {
             p.groups((self.f.mm, [0; 3]), &self.args(b), &[w, x, y], &[8192], b.div_ceil(32), self.n.div_ceil(64), 128);
@@ -446,7 +460,7 @@ impl Mat {
 
     /// Row `i` of the output uses expert `ids[i]` and input row `i / per_row`.
     fn mul_id(&self, p: &Pass, x: At, y: At, ids: At, offs: At, rows: usize, per_row: usize) {
-        let key = (self.f.mv_id, [0, per_row as i32, 0]);
+        let key = (self.f.mv_id, [0, per_row as i32, 4]);
         p.groups(key, &self.args(1), &[self.at, x, y, ids, offs], &[], self.n.div_ceil(16), rows, 128);
     }
 }
@@ -571,6 +585,8 @@ struct Scratch {
     g: Buf,
     u: Buf,
     rope: Buf,
+    /// One `Seat` per row.
+    seats: Buf,
     logits: Buf,
     // Mixture of experts
     router: Buf,
@@ -592,7 +608,10 @@ pub struct MetalModel {
     out: Mat,
     stream: Option<RefCell<Stream>>,
     s: Scratch,
-    pos: usize,
+    /// Positions in use, per slot.
+    pos: Vec<usize>,
+    /// The slot that everything but `forward_slots` works on.
+    slot: usize,
     /// Last value of the shared event.
     tick: u64,
     max_batch: usize,
@@ -639,6 +658,7 @@ impl MetalModel {
             g: f(ffn)?,
             u: f(ffn)?,
             rope: f(b * c.head_dim)?,
+            seats: gpu.alloc(b * size_of::<Seat>())?,
             logits: f(MV_MAX * c.vocab_size)?,
             router: f(b * c.n_experts)?,
             ids: f(z)?,
@@ -669,10 +689,21 @@ impl MetalModel {
             // A streaming cache may use what is free now, minus 2 GiB for macOS and other programs.
             limit.min((get_system_ram_bytes().0 as usize).saturating_sub(other + (2 << 30)))
         };
+        let streamed = moe && expert_bytes > budget;
+        let slots = match opts.slots {
+            _ if streamed => 1,
+            // Half of what is left next to the weights, up to eight conversations.
+            0 => {
+                let free = (get_system_ram_bytes().0 as usize).saturating_sub(2 << 30).min(gpu.working_set() / 100 * 97);
+                (free.saturating_sub(total + gpu_bytes(&s) + used_before) / 2 / kv_bytes).clamp(1, 8)
+            }
+            n => n.min(MV_MAX),
+        };
+        let other = other + (slots - 1) * kv_bytes;
         let mut weights = Vec::new();
         let mut places: HashMap<String, At> = HashMap::new();
         let mut stream = None;
-        if expert_bytes <= budget || !moe {
+        if !streamed {
             map_file(&gpu, &m, &mut weights, &mut places)?;
         } else {
             let mut dense: Vec<&TensorInfo> = m.layers.iter().flat_map(|l| l.mats()).filter(|t| t.dims.len() < 3).collect();
@@ -719,8 +750,8 @@ impl MetalModel {
                 bias: [opt(&l.q_bias)?, opt(&l.k_bias)?, opt(&l.v_bias)?],
                 qkv: [mat(&l.q), mat(&l.k), mat(&l.v)],
                 o: mat(&l.o),
-                k_cache: gpu.alloc(kv_cap * kv_dim * 2)?,
-                v_cache: gpu.alloc(kv_cap * kv_dim * 2)?,
+                k_cache: gpu.alloc(slots * kv_cap * kv_dim * 2)?,
+                v_cache: gpu.alloc(slots * kv_cap * kv_dim * 2)?,
                 mlp: match &l.ffn {
                     Ffn::Dense { gate, up, down } => Mlp::Dense([mat(gate), mat(up), mat(down)]),
                     Ffn::Moe { route, gate, up, down } => {
@@ -762,7 +793,8 @@ impl MetalModel {
             layers,
             stream: stream.map(RefCell::new),
             s,
-            pos: 0,
+            pos: vec![0; slots],
+            slot: 0,
             tick: 0,
             max_batch: b.min(c.max_seq_len),
             kv_cap,
@@ -776,13 +808,20 @@ impl MetalModel {
         p.groups(("rms_norm", [0; 3]), &a, &[x, g.at(0), y], &[], rows, 1, 32);
     }
 
-    fn attention(&self, p: &Pass, l: &Layer, b: usize) {
+    /// First place of the current slot in the KV cache, in positions.
+    fn base(&self, slot: usize) -> usize {
+        slot * self.m.cfg.n_kv_heads * self.kv_cap
+    }
+
+    /// Keys and values for all `b` rows, the output only for the last `n`.
+    fn attention(&self, p: &Pass, l: &Layer, b: usize, n: usize) {
         let (c, s) = (&self.m.cfg, &self.s);
-        let matrix = b > MV_MAX;
+        let matrix = n > MV_MAX;
+        let skip = b - n;
         self.norm(p, s.x.at(0), &l.attn_norm, s.h.at(0), b);
         p.barrier();
-        for (w, y) in l.qkv.iter().zip([&s.q, &s.k, &s.v]) {
-            w.mul(p, w.at, s.h.at(0), y.at(0), b);
+        for (w, y, skip) in [(&l.qkv[0], &s.q, skip), (&l.qkv[1], &s.k, 0), (&l.qkv[2], &s.v, 0)] {
+            w.mul(p, w.at, s.h.at(skip * c.dim * 4), y.at(0), b - skip);
         }
         p.barrier();
         if l.bias.iter().any(|b| b.is_some()) {
@@ -793,13 +832,16 @@ impl MetalModel {
             }
             p.barrier();
         }
+        let seats = |skip: usize| s.seats.at(skip * size_of::<Seat>());
         let head = |x: &Buf, heads: usize, norm: Option<&Buf>, rope: bool, out: Option<&Buf>, kv: bool| {
-            let a = HeadArgs { heads: heads as i32, hd: c.head_dim as i32, pos0: self.pos as i32, cap: self.kv_cap as i32, eps: c.rms_eps };
+            let skip = if kv { 0 } else { skip };
+            let a = HeadArgs { heads: heads as i32, hd: c.head_dim as i32, cap: self.kv_cap as i32, eps: c.rms_eps };
             let rope = if rope { 1 + c.rope_mode } else { 0 };
             let key = ("head_store", [norm.is_some() as i32, rope, if kv { 2 } else { out.is_some() as i32 }]);
             // Unused slots still need a valid buffer.
-            let bufs = [x.at(0), norm.unwrap_or(x).at(0), s.rope.at(0), out.unwrap_or(x).at(0)];
-            p.groups(key, &a, &bufs, &[], heads, b, 32);
+            let rope = s.rope.at(skip * c.head_dim * 4);
+            let bufs = [x.at(0), norm.unwrap_or(x).at(0), rope, out.unwrap_or(x).at(0), seats(skip)];
+            p.groups(key, &a, &bufs, &[], heads, b - skip, 32);
         };
         head(&s.q, c.n_heads, l.q_norm.as_ref(), true, matrix.then_some(&s.qh), false);
         head(&s.k, c.n_kv_heads, l.k_norm.as_ref(), true, Some(&l.k_cache), true);
@@ -809,27 +851,34 @@ impl MetalModel {
             heads: c.n_heads as i32,
             group: (c.n_heads / c.n_kv_heads) as i32,
             hd: c.head_dim as i32,
-            pos0: self.pos as i32,
-            b: b as i32,
+            pos0: self.pos[self.slot] as i32,
+            b: n as i32,
             cap: self.kv_cap as i32,
             scale: c.attn_scale,
         };
         let (kc, vc, out) = (l.k_cache.at(0), l.v_cache.at(0), s.a.at(0));
         if matrix {
             let key = ("attn_mat", [c.head_dim as i32 / 8, 0, 0]);
-            p.groups(key, &a, &[s.qh.at(0), kc, vc, out], &[ATTN_MAT_BYTES], c.n_heads, b.div_ceil(32), 128);
+            let slot = self.base(self.slot) * c.head_dim * 2;
+            let (kc, vc) = (l.k_cache.at(slot), l.v_cache.at(slot));
+            p.groups(key, &a, &[s.qh.at(0), kc, vc, out], &[ATTN_MAT_BYTES], c.n_heads, n.div_ceil(32), 128);
         } else {
             let mem = (32 + 16 * c.head_dim) * 4;
-            p.groups((attn_vec(c.head_dim).unwrap(), [0; 3]), &a, &[s.q.at(0), kc, vc, out], &[mem], c.n_heads, b, 512);
+            p.groups((attn_vec(c.head_dim).unwrap(), [0; 3]), &a, &[s.q.at(0), kc, vc, out, seats(skip)], &[mem], c.n_heads, n, 512);
         }
         p.barrier();
-        l.o.mul(p, l.o.at, out, s.t.at(0), b);
+        l.o.mul(p, l.o.at, out, s.t.at(0), n);
         p.barrier();
-        self.add(p, b);
+        self.add(p, self.row(skip), n);
     }
 
-    fn add(&self, p: &Pass, b: usize) {
-        p.bind(("add", [0; 3]), std::ptr::null(), 0, &[self.s.x.at(0), self.s.t.at(0)]);
+    /// Row `i` of the residual stream.
+    fn row(&self, i: usize) -> At {
+        self.s.x.at(i * self.m.cfg.dim * 4)
+    }
+
+    fn add(&self, p: &Pass, x: At, b: usize) {
+        p.bind(("add", [0; 3]), std::ptr::null(), 0, &[x, self.s.t.at(0)]);
         let n = b * self.m.cfg.dim / 4;
         msg![(); p.enc, "dispatchThreads:threadsPerThreadgroup:"; Size(n, 1, 1) => Size, Size(n.min(256), 1, 1) => Size];
         p.barrier();
@@ -854,16 +903,16 @@ impl MetalModel {
     }
 
     /// Weighted expert outputs into `x`; output row `slot[i]` belongs to choice `i`.
-    fn moe_sum(&self, p: &Pass, slot: &Buf, b: usize) {
+    fn moe_sum(&self, p: &Pass, x: At, slot: &Buf, b: usize) {
         let (c, s) = (&self.m.cfg, &self.s);
         let n4 = c.dim as i32 / 4;
-        let bufs = [s.x.at(0), s.out.at(0), s.weight.at(0), slot.at(0)];
+        let bufs = [x, s.out.at(0), s.weight.at(0), slot.at(0)];
         p.threads(("moe_sum", [c.n_experts_used as i32, 0, 0]), &n4, &bufs, n4 as usize, b);
         p.barrier();
     }
 
     /// Every (token, choice) pair as its own row. `ids` index the three runs of `stride` in `offs`.
-    fn experts_by_row(&self, p: &Pass, ex: &Experts, ids: &Buf, offs: &Buf, stride: usize, b: usize) {
+    fn experts_by_row(&self, p: &Pass, x: At, ex: &Experts, ids: &Buf, offs: &Buf, stride: usize, b: usize) {
         let (c, s) = (&self.m.cfg, &self.s);
         let (k, z) = (c.n_experts_used, b * c.n_experts_used);
         let offs = |i: usize| offs.at(i * stride * 8);
@@ -873,7 +922,7 @@ impl MetalModel {
         self.swiglu(p, z * c.expert_ffn_dim);
         mats[2].mul_id(p, s.g.at(0), s.out.at(0), ids.at(0), offs(2), z, 1);
         p.barrier();
-        self.moe_sum(p, &s.identity, b);
+        self.moe_sum(p, x, &s.identity, b);
     }
 
     /// Prompt batches: rows are grouped by expert so each expert is one matrix product.
@@ -901,7 +950,7 @@ impl MetalModel {
         self.swiglu(p, z * ffn);
         each(&|g, at, n| ex.mats[2].mul(p, w(2, g), s.g.at(at * ffn * 4), s.out.at(at * dim * 4), n));
         p.barrier();
-        self.moe_sum(p, &s.slot, b);
+        self.moe_sum(p, self.row(0), &s.slot, b);
     }
 
     /// Reads the routing result and sorts it by expert: (expert, rows) in ascending order.
@@ -927,15 +976,24 @@ impl MetalModel {
         count.into_iter().enumerate().filter(|g| g.1 > 0).collect()
     }
 
-    fn run(&mut self, tokens: &[u32], is_decode: bool, stats: &mut RunStats) -> Result<usize, String> {
-        let (b, dim) = (tokens.len(), self.m.cfg.dim);
+    /// `seats` gives slot and position of every token. Batches above `MV_MAX` stay in one slot.
+    fn run(&mut self, tokens: &[u32], seats: &[(usize, usize)], is_decode: bool, stats: &mut RunStats) -> Result<usize, String> {
+        let (b, dim, hd) = (tokens.len(), self.m.cfg.dim, self.m.cfg.head_dim);
         self.m.embed(tokens, &mut self.s.x.slice::<f32>()[..b * dim])?;
-        self.m.rope_table(self.pos, b, self.s.rope.slice());
+        for (i, &(slot, pos)) in seats.iter().enumerate() {
+            self.m.rope_table(pos, 1, &mut self.s.rope.slice()[i * hd..(i + 1) * hd]);
+            self.s.seats.slice::<Seat>()[i] = Seat { pos: pos as i32, base: self.base(slot) as i32 };
+        }
         let stream = self.stream.is_some();
         let mut p = self.gpu.begin();
+        let all = b;
         for (i, l) in self.layers.iter().enumerate() {
-            self.attention(&p, l, b);
-            self.norm(&p, self.s.x.at(0), &l.ffn_norm, self.s.h.at(0), b);
+            // Of a prompt only the last row is read, so the last layer computes just that one.
+            // The GPU and `serve_misses` agree on the batch size, so streaming keeps all rows.
+            let b = if is_decode || stream || i + 1 < self.layers.len() { all } else { 1 };
+            let x = self.row(all - b);
+            self.attention(&p, l, all, b);
+            self.norm(&p, x, &l.ffn_norm, self.s.h.at(0), b);
             p.barrier();
             match &l.mlp {
                 Mlp::Dense([gate, up, down]) => {
@@ -945,14 +1003,14 @@ impl MetalModel {
                     self.swiglu(&p, b * gate.n);
                     down.mul(&p, down.at, s.g.at(0), s.t.at(0), b);
                     p.barrier();
-                    self.add(&p, b);
+                    self.add(&p, x, b);
                 }
                 Mlp::Moe { route, ex } if stream && b <= MV_MAX => {
                     self.route(&p, route, b);
                     p.hand_over(self.tick + 2 * i as u64 + 1);
-                    self.experts_by_row(&p, ex, &self.s.identity, &self.s.offs, MV_MAX * self.m.cfg.n_experts_used, b);
+                    self.experts_by_row(&p, x, ex, &self.s.identity, &self.s.offs, MV_MAX * self.m.cfg.n_experts_used, b);
                 }
-                Mlp::Moe { route, ex } => p = self.moe(p, i, route, ex, b, is_decode, stats)?,
+                Mlp::Moe { route, ex } => p = self.moe(p, x, i, route, ex, b, is_decode, stats)?,
             }
         }
         let rows = if is_decode { b } else { 1 };
@@ -967,16 +1025,15 @@ impl MetalModel {
         self.tick += 2 * self.layers.len() as u64;
         ran?;
         served?;
-        self.pos += b;
         Ok(rows)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn moe<'a>(&'a self, p: Pass<'a>, l: usize, route: &Mat, ex: &Experts, b: usize, decode: bool, stats: &mut RunStats) -> Result<Pass<'a>, String> {
+    fn moe<'a>(&'a self, p: Pass<'a>, x: At, l: usize, route: &Mat, ex: &Experts, b: usize, decode: bool, stats: &mut RunStats) -> Result<Pass<'a>, String> {
         let n = self.m.cfg.n_experts;
         self.route(&p, route, b);
         if b <= MV_MAX && self.stream.is_none() {
-            self.experts_by_row(&p, ex, &self.s.ids, &ex.offs, n, b);
+            self.experts_by_row(&p, x, ex, &self.s.ids, &ex.offs, n, b);
             return Ok(p);
         }
         // Rows are grouped by expert on the CPU, which also loads the missing experts.
@@ -1037,8 +1094,11 @@ impl Engine for MetalModel {
         stats: &mut RunStats,
     ) -> Result<(Option<u32>, usize), String> {
         let t0 = Instant::now();
-        check_batch(tokens, self.pos, self.m.cfg.max_seq_len, if is_decode { MV_MAX } else { self.max_batch })?;
-        let rows = self.run(tokens, is_decode, stats)?;
+        let (slot, pos) = (self.slot, self.pos[self.slot]);
+        check_batch(tokens, pos, self.m.cfg.max_seq_len, if is_decode { MV_MAX } else { self.max_batch })?;
+        let seats: Vec<_> = (0..tokens.len()).map(|i| (slot, pos + i)).collect();
+        let rows = self.run(tokens, &seats, is_decode, stats)?;
+        self.pos[slot] += tokens.len();
         if is_decode {
             stats.t_gpu_trunk_s += dur_s(t0.elapsed());
         }
@@ -1053,14 +1113,59 @@ impl Engine for MetalModel {
         &mut self.s.logits.slice::<f32>()[row * v..(row + 1) * v]
     }
     fn rollback_kv(&mut self, new_pos: usize) {
-        self.pos = self.pos.min(new_pos);
+        self.pos[self.slot] = self.pos[self.slot].min(new_pos);
     }
     fn reset_cache(&mut self) -> Result<(), String> {
-        self.pos = 0;
+        self.pos[self.slot] = 0;
         Ok(())
     }
     fn pos(&self) -> usize {
-        self.pos
+        self.pos[self.slot]
+    }
+    fn slots(&self) -> usize {
+        self.pos.len()
+    }
+    fn use_slot(&mut self, slot: usize) {
+        self.slot = slot;
+    }
+    fn forward_slots(&mut self, next: &[(usize, u32)], stats: &mut RunStats) -> Result<(), String> {
+        let tokens: Vec<u32> = next.iter().map(|n| n.1).collect();
+        let seats: Vec<_> = next.iter().map(|n| (n.0, self.pos[n.0])).collect();
+        for &(_, pos) in &seats {
+            check_batch(&tokens, pos, self.m.cfg.max_seq_len + tokens.len() - 1, MV_MAX)?;
+        }
+        self.run(&tokens, &seats, true, stats)?;
+        for n in next {
+            self.pos[n.0] += 1;
+        }
+        Ok(())
+    }
+    fn save_kv(&self, n: usize) -> Option<Vec<u8>> {
+        let c = &self.m.cfg;
+        let mut out = Vec::with_capacity(self.kv_bytes(n));
+        for buf in self.layers.iter().flat_map(|l| [&l.k_cache, &l.v_cache]) {
+            for h in 0..c.n_kv_heads {
+                let at = (self.base(self.slot) + h * self.kv_cap) * c.head_dim * 2;
+                out.extend_from_slice(&buf.slice::<u8>()[at..at + n * c.head_dim * 2]);
+            }
+        }
+        Some(out)
+    }
+    fn load_kv(&mut self, saved: &[u8], n: usize, keep: usize) {
+        let c = &self.m.cfg;
+        let row = c.head_dim * 2;
+        assert!(saved.len() == self.kv_bytes(n) && keep <= n && keep <= c.max_seq_len);
+        let mut heads = saved.chunks_exact(n * row);
+        for buf in self.layers.iter().flat_map(|l| [&l.k_cache, &l.v_cache]) {
+            for h in 0..c.n_kv_heads {
+                let at = (self.base(self.slot) + h * self.kv_cap) * row;
+                buf.slice::<u8>()[at..at + keep * row].copy_from_slice(&heads.next().unwrap()[..keep * row]);
+            }
+        }
+        self.pos[self.slot] = keep;
+    }
+    fn kv_bytes(&self, n: usize) -> usize {
+        self.m.kv_bytes(n)
     }
     fn max_seq(&self) -> usize {
         self.m.cfg.max_seq_len
@@ -1139,10 +1244,22 @@ mod tests {
         GgmlType::F32,
     ];
 
+    /// GitHub's macOS machines have no Apple silicon GPU to test on. Kernels that do not compile are
+    /// a failure, not a reason to skip.
+    fn test_gpu() -> Option<Gpu> {
+        match Gpu::new() {
+            Ok(gpu) => Some(gpu),
+            Err(e) if e.contains("did not compile") => panic!("{e}"),
+            Err(e) => {
+                eprintln!("skipped: {e}");
+                None
+            }
+        }
+    }
+
     #[test]
     fn matrix_kernels_match_the_scalar_reference_at_every_batch_size() {
-        // GitHub's macOS machines have no Apple silicon GPU to test on.
-        let Ok(gpu) = Gpu::new() else { return eprintln!("skipped: no supported GPU") };
+        let Some(gpu) = test_gpu() else { return };
         let (n, k, max) = (70usize, 512usize, 45usize);
         let mut seed = 0x1234_5678_9ABC_DEF0;
         let x: Vec<f32> = (0..k * max).map(|_| pseudo_rng(&mut seed)).collect();
@@ -1189,7 +1306,7 @@ mod tests {
 
     #[test]
     fn both_attention_kernels_match_the_cpu() {
-        let Ok(gpu) = Gpu::new() else { return eprintln!("skipped: no supported GPU") };
+        let Some(gpu) = test_gpu() else { return };
         let (heads, kv, cap, pos0, b) = (6usize, 2usize, 128usize, 37usize, 21usize);
         for hd in [32usize, 64, 96, 128, 192, 256] {
             let mut seed = 77 + hd as u64;
@@ -1218,7 +1335,11 @@ mod tests {
             };
             let (y1, y2) = (gpu.alloc(q.len() * 4).unwrap(), gpu.alloc(q.len() * 4).unwrap());
             let p = gpu.begin();
-            p.groups((attn_vec(hd).unwrap(), [0; 3]), &a, &[qb.at(0), kb.at(0), vb.at(0), y1.at(0)], &[(32 + 16 * hd) * 4], heads, b, 512);
+            let seats = gpu.alloc(b * size_of::<Seat>()).unwrap();
+            for (i, s) in seats.slice::<Seat>()[..b].iter_mut().enumerate() {
+                *s = Seat { pos: (pos0 + i) as i32, base: 0 };
+            }
+            p.groups((attn_vec(hd).unwrap(), [0; 3]), &a, &[qb.at(0), kb.at(0), vb.at(0), y1.at(0), seats.at(0)], &[(32 + 16 * hd) * 4], heads, b, 512);
             let key = ("attn_mat", [hd as i32 / 8, 0, 0]);
             p.groups(key, &a, &[qh.at(0), kb.at(0), vb.at(0), y2.at(0)], &[ATTN_MAT_BYTES], heads, b.div_ceil(32), 128);
             p.finish().unwrap();
@@ -1234,6 +1355,44 @@ mod tests {
                         assert!((g - w).abs() < tol, "{name} hd={hd} row {i}: {g} vs {w}");
                     }
                 }
+            }
+        }
+    }
+
+    /// `BRUTAL_TEST_MODEL=model.gguf cargo test --release slots -- --ignored`
+    #[test]
+    #[ignore = "needs a model file"]
+    fn slots_do_not_influence_each_other() {
+        let path = std::env::var("BRUTAL_TEST_MODEL").unwrap();
+        let opts = LoadOptions { max_ctx: 512, slots: 3, ..Default::default() };
+        let mut m = MetalModel::load(HostModel::open(&path, 512).unwrap(), &opts).unwrap();
+        let mut stats = RunStats::default();
+        let prompts: Vec<Vec<u32>> = [40u32, 7, 100].iter().map(|&n| (0..n).map(|i| 100 + i * n).collect()).collect();
+        let bits = |m: &mut MetalModel, row: usize| m.logits_row_mut(row).iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        // Alone, one after the other, then three more tokens each.
+        let mut alone = Vec::new();
+        for p in &prompts {
+            m.reset_cache().unwrap();
+            m.forward_tokens(p, false, false, &mut stats).unwrap();
+            for t in 0..3 {
+                m.forward_tokens(&[500 + t], true, false, &mut stats).unwrap();
+                alone.push(bits(&mut m, 0));
+            }
+        }
+        for (i, p) in prompts.iter().enumerate() {
+            m.use_slot(i);
+            m.reset_cache().unwrap();
+            m.forward_tokens(p, false, false, &mut stats).unwrap();
+        }
+        // Save and restore one of them on the way.
+        m.use_slot(1);
+        let saved = m.save_kv(7).unwrap();
+        m.load_kv(&vec![0; m.kv_bytes(9)], 9, 9);
+        m.load_kv(&saved, 7, 7);
+        for t in 0..3 {
+            m.forward_slots(&[(2, 500 + t), (0, 500 + t), (1, 500 + t)], &mut stats).unwrap();
+            for (row, slot) in [2, 0, 1].into_iter().enumerate() {
+                assert!(bits(&mut m, row) == alone[slot * 3 + t as usize], "slot {slot}, token {t}");
             }
         }
     }
