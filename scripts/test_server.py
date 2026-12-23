@@ -40,6 +40,8 @@ def server(*extra):
     for line in p.stderr:
         if "[serve]" in line:
             break
+    else:
+        raise RuntimeError(line)
     threading.Thread(target=p.stderr.read, daemon=True).start()
     try:
         yield
@@ -74,9 +76,13 @@ def restart():
     """--prompt-cache: a new process continues where the last one stopped."""
     ask = [{"role": "user", "content": "Remember: " + "the red box holds seven keys. " * 80 + "How many keys does the red box hold?"}]
     with tempfile.TemporaryDirectory() as d:
-        with server("--prompt-cache", d):
-            chat(ask)
-            want = chat(ask)
+        try:
+            with server("--prompt-cache", d):
+                chat(ask)
+                want = chat(ask)
+        except RuntimeError as e:
+            assert "works with the Metal and CPU backends" in str(e), e
+            return print("--prompt-cache is refused on this backend, as it should be")
         with server("--prompt-cache", d):
             t = time.time()
             got = chat(ask)

@@ -204,8 +204,8 @@ have not repeated.
 | Batches of different conversations on Metal | Bit-identical to each conversation alone |
 | Three models on the CPU against llama.cpp on the CPU | Same greedy text 5 of 12. The others part where llama.cpp's best two tokens were nearly equal (0.04 to 0.33 in log probability) |
 | Qwen3-30B-A3B Q2_K with a full, a 6.9 GB and a 1.5 GB cache | Identical text |
-| Server: streaming, follow-ups, bad input, disconnects, 40 requests at once, parallel answers equal to single ones, restart with `--prompt-cache` | Pass on Metal and CPU |
-| CUDA on a Tesla T4 | All 37 tests pass, including FerrousLLM's 22. Qwen3 0.6B writes the same text as FerrousLLM |
+| Server: streaming, follow-ups, bad input, disconnects, 40 requests at once, parallel answers equal to single ones, restart with `--prompt-cache` | Pass on Metal and CPU, and on CUDA without `--prompt-cache`, which it refuses |
+| CUDA on a Tesla T4 | All 39 tests pass, including FerrousLLM's 22. Qwen3 0.6B writes the same text at the same speed as v0.1.0 |
 
 | Not tested | |
 |---|---|
