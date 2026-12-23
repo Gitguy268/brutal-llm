@@ -400,6 +400,7 @@ fn open_cuda() -> Result<Backend, String> {
 }
 
 /// Metal when it is allowed and covers the model, otherwise the CPU.
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))] // only Metal has slots
 fn load_host(cli: &CliArgs, path: &str, slots: usize) -> Result<Box<dyn Engine>, String> {
     let model = HostModel::open(path, cli.ctx)?;
     #[cfg(target_os = "macos")]
