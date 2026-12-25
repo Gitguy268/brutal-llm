@@ -43,7 +43,7 @@ fn hash(seed: u64, bytes: &[u8]) -> u64 {
 }
 
 /// Tells model files apart by size and by samples from the whole file, without reading all of it.
-fn fingerprint(model: &Path) -> std::io::Result<u64> {
+pub fn fingerprint(model: &Path) -> std::io::Result<u64> {
     let mut f = File::open(model)?;
     let len = f.metadata()?.len();
     let mut h = hash(len, &[]);

@@ -65,6 +65,7 @@ brutal-llm run -m Qwen3-0.6B-Q8_0.gguf --chat -p "Why is the sky blue?"
 | `--spec auto\|ngram\|draft\|none` | Drafting. `auto` is the default for greedy output on Metal and CPU |
 | `--draft-model FILE` | A small model that drafts for a large one |
 | `--no-think` | Skip the reasoning part of models that have one |
+| `--ane` | Read long prompts on the Neural Engine of a Mac, see [below](#neural-engine) |
 
 `brutal-llm --help` lists the rest.
 
@@ -102,6 +103,36 @@ read the files. They take up to 4 GB, after which the oldest go first.
 
 The server listens on 127.0.0.1 only and refuses requests from other websites. Tools, JSON mode and images are not supported, and a request
 for tools or JSON mode gets an error.
+
+## Neural Engine
+
+With `--ane` the Neural Engine of an Apple silicon Mac reads long prompts, and the GPU writes the answer.
+It works in `run`, `chat` and `serve` with Llama, Qwen2 and Qwen3 models on macOS 15 or newer.
+
+```sh
+brutal-llm serve -m Qwen3-0.6B-Q8_0.gguf --ane
+```
+
+The first time it converts the model, which took 20 to 40 seconds for the models below. After that,
+loading takes about a second. The GPU reads the prompts until it is ready.
+
+| 2040 tokens | GPU | With `--ane` | First 512 of them | With `--ane` |
+|---|---|---|---|---|
+| Qwen2.5 0.5B Q8_0 | 0.66 s | 0.53 s | 149 ms | 77 ms |
+| Qwen3 0.6B Q8_0 | 1.04 s | 0.78 s | 201 ms | 108 ms |
+| Llama 3.2 1B Q4_K_M | 1.63 s | 1.02 s | 384 ms | 181 ms |
+
+- The Neural Engine calculates in 16 bits, so an answer can differ from the one without `--ane`. On 16
+  prompts of up to 1500 tokens the first word was always the same. The first 64 tokens were the same for
+  13 (Qwen3) and 10 (Llama); the others said the same in slightly different words, or went another way
+  halfway through.
+- It needs a second copy of the weights in 16 bits. For Llama 3.2 1B that is about 5 GB on disk, and about
+  4 GB of memory while it reads, which macOS takes back when it is idle. A model that does not fit in free
+  memory stays on the GPU; on a Mac with 16 GB that includes a 3B.
+- The GPU still reads pieces of fewer than about 300 tokens, and everything after position 2048.
+- Mixture-of-experts models, draft models and models under about 250 million parameters use the GPU.
+
+To remove the converted models: `rm -r ~/Library/Caches/brutal-llm`.
 
 ## What runs
 
@@ -202,6 +233,7 @@ have not repeated.
 | The four small models above on Metal against llama.cpp, 4 prompts each | Same greedy text 16 of 16, same top five 15 of 16; the other is a tie for fifth place |
 | Qwen3-30B-A3B Q2_K on Metal against llama.cpp, 4 prompts | Same top five 4 of 4, same greedy text 2 of 4. The others part where llama.cpp's best two tokens were nearly equal (0.10 and 0.11 in log probability) |
 | Batches of different conversations on Metal | Bit-identical to each conversation alone |
+| Keys and values from the Neural Engine against Metal, 2040 tokens, four models | At most 3.2% apart, same next token after every block |
 | Three models on the CPU against llama.cpp on the CPU | Same greedy text 5 of 12. The others part where llama.cpp's best two tokens were nearly equal (0.04 to 0.33 in log probability) |
 | Qwen3-30B-A3B Q2_K with a full, a 6.9 GB and a 1.5 GB cache | Identical text |
 | Server: streaming, follow-ups, bad input, disconnects, 40 requests at once, parallel answers equal to single ones, restart with `--prompt-cache` | Pass on Metal and CPU, and on CUDA without `--prompt-cache`, which it refuses |
@@ -227,5 +259,5 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems [in private](SE
 
 ## License
 
-[Apache-2.0](LICENSE). [NOTICE](NOTICE) lists the work this builds on: FerrousLLM by Rohit Patil and
+[Apache-2.0](LICENSE), except `src/ane.rs`, which is MIT. [NOTICE](NOTICE) lists the work this builds on: FerrousLLM by Rohit Patil and
 contributors, NeuralSplice by Joshua Warren, and ggml's Metal kernels.

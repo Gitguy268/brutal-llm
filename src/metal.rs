@@ -59,6 +59,10 @@ macro_rules! msg {
     }};
 }
 
+// Below the macro and inside this module, because it uses the helpers here.
+#[path = "ane.rs"]
+mod ane;
+
 fn class(name: &CStr) -> Id {
     unsafe { objc_getClass(name.as_ptr()) }
 }
@@ -620,6 +624,7 @@ pub struct MetalModel {
     /// Buffers the `Mat`s point into.
     _weights: Vec<Buf>,
     gpu: Gpu,
+    ane: Option<ane::Ane>,
     // Last: the buffers above map its file.
     m: HostModel,
 }
@@ -799,8 +804,31 @@ impl MetalModel {
             max_batch: b.min(c.max_seq_len),
             kv_cap,
             gpu,
+            ane: None,
             m,
         })
+    }
+
+    /// From now on the Neural Engine reads long prompts.
+    pub fn use_ane(&mut self) -> Result<(), String> {
+        self.ane = Some(ane::Ane::start(&self.m)?);
+        Ok(())
+    }
+
+    /// Reads all but the last token on the Neural Engine, if that is faster. Returns how many it did.
+    fn read_ahead(&mut self, tokens: &[u32], pos: usize) -> usize {
+        let n = tokens.len() - 1;
+        let Some(ane) = &mut self.ane else { return 0 };
+        let Some(reader) = ane.reader() else { return 0 };
+        let caches: Vec<&Buf> = self.layers.iter().flat_map(|l| [&l.k_cache, &l.v_cache]).collect();
+        let base = self.slot * self.m.cfg.n_kv_heads * self.kv_cap;
+        match reader.read(&self.m, &tokens[..n], pos, &caches, |h| base + h * self.kv_cap) {
+            Ok(done) => n * done as usize,
+            Err(e) => {
+                ane.give_up(&e);
+                0
+            }
+        }
     }
 
     fn norm(&self, p: &Pass, x: At, g: &Buf, y: At, rows: usize) {
@@ -1097,7 +1125,8 @@ impl Engine for MetalModel {
         let (slot, pos) = (self.slot, self.pos[self.slot]);
         check_batch(tokens, pos, self.m.cfg.max_seq_len, if is_decode { MV_MAX } else { self.max_batch })?;
         let seats: Vec<_> = (0..tokens.len()).map(|i| (slot, pos + i)).collect();
-        let rows = self.run(tokens, &seats, is_decode, stats)?;
+        let done = if is_decode { 0 } else { self.read_ahead(tokens, pos) };
+        let rows = self.run(&tokens[done..], &seats[done..], is_decode, stats)?;
         self.pos[slot] += tokens.len();
         if is_decode {
             stats.t_gpu_trunk_s += dur_s(t0.elapsed());
