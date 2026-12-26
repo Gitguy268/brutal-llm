@@ -46,6 +46,11 @@ pub trait Engine {
         Err("this backend has one slot".into())
     }
 
+    /// True when reading a prompt of `total` tokens from the start beats keeping the first `keep`.
+    fn rather_restart(&mut self, _keep: usize, _total: usize) -> bool {
+        false
+    }
+
     /// Keys and values of the first `n` positions, or `None` if the backend cannot copy them.
     fn save_kv(&self, _n: usize) -> Option<Vec<u8>> {
         None

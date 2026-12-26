@@ -1154,6 +1154,11 @@ impl Engine for MetalModel {
     fn slots(&self) -> usize {
         self.pos.len()
     }
+    /// The Neural Engine's fastest block starts at position 0. Keeping only the few tokens every
+    /// chat starts with would skip it.
+    fn rather_restart(&mut self, keep: usize, total: usize) -> bool {
+        keep < ane::N / 2 && total - keep >= ane::WORTH_IT[0] && self.ane.as_mut().is_some_and(|a| a.reader().is_some())
+    }
     fn use_slot(&mut self, slot: usize) {
         self.slot = slot;
     }
