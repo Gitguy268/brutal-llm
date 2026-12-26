@@ -22,14 +22,14 @@ unsafe extern "C" {
 }
 
 /// Tokens per block.
-const N: usize = PREFILL;
+pub(super) const N: usize = PREFILL;
 /// Earlier positions a block can look back on; one function in the Core ML file for each. Only two,
 /// because macOS keeps the weights in memory once per function. Later positions are for the GPU.
 const PASTS: [usize; 2] = [0, 1536];
 /// From this many tokens on, each of them is faster than Metal. Every block takes the same time,
 /// however few tokens are in it. shortcut: these and `SMALLEST` are measured on an M4 only, with
 /// models of 0.5B to 1.2B; time both at the start if other chips turn out to differ.
-const WORTH_IT: [usize; 2] = [288, 448];
+pub(super) const WORTH_IT: [usize; 2] = [288, 448];
 /// The GPU is faster for models with less than this in 16-bit weights, such as SmolLM2 135M.
 const SMALLEST: u64 = 500_000_000;
 /// Raise it when the graph changes, so that old files are not used.
@@ -848,6 +848,8 @@ mod tests {
             assert!(m.ane.as_ref().unwrap().job.is_some(), "no reader");
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
+        // (kept, total): only a short start of a long prompt is read again.
+        assert_eq!([(4, 2000), (4, 200), (600, 2000), (1990, 2000)].map(|(k, t)| m.rather_restart(k, t)), [true, false, false, false]);
         read(&mut m, 512);
         let ane = read(&mut m, 512);
         assert!(m.ane.as_ref().unwrap().reader.is_some(), "it gave up");

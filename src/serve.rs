@@ -185,6 +185,9 @@ impl Server {
             model.load_kv(&kv, n, found);
             keep = found;
         }
+        if model.rather_restart(keep, tokens.len()) {
+            keep = 0;
+        }
         if let Some(d) = self.draft.as_mut() {
             // A draft model with an extra thinking block in its prompt sits at other positions.
             let aligned = d.can_rewind() && d.tokenizer().has_think_template == model.tokenizer().has_think_template;
