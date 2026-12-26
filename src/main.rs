@@ -140,6 +140,7 @@ OPTIONS:
   --think / --no-think  Enable or suppress <think> reasoning block (when supported)
   --no-preload          Disable startup MoE cache pre-warming (for cold-start A/B tests)
   --cpu-only            Run on the CPU, without any GPU driver
+  --ane                 Read long prompts on the Neural Engine of a Mac
 "#
     );
 }
@@ -171,6 +172,7 @@ struct CliArgs {
     spec_k: usize,
     runs: usize,
     cpu_only: bool,
+    ane: bool,
     backend: String,
     port: u16,
     /// 0 = what fits.
@@ -221,6 +223,7 @@ fn parse_args() -> Result<CliArgs, String> {
         spec_k: 4,
         runs: 2,
         cpu_only: false,
+        ane: false,
         backend: "auto".to_string(),
         port: 8080,
         slots: 0,
@@ -269,6 +272,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--slots" => { cli.slots = next(i)?.parse().map_err(|_| "bad --slots")?; i += 2; }
             "--prompt-cache" => { cli.prompt_cache = Some(next(i)?); i += 2; }
             "--cpu-only" => { cli.cpu_only = true; i += 1; }
+            "--ane" => { cli.ane = true; i += 1; }
             "--think" => { cli.think = Some(true); i += 1; }
             "--no-think" => { cli.think = Some(false); i += 1; }
             "--no-preload" => { cli.preload = false; i += 1; }
@@ -407,7 +411,15 @@ fn load_host(cli: &CliArgs, path: &str, slots: usize) -> Result<Box<dyn Engine>,
     if !cli.cpu_only && cli.backend != "cpu" {
         let opts = LoadOptions { max_ctx: cli.ctx, ram_cache_mb: cli.ram_mb, slots, ..Default::default() };
         match metal::MetalModel::load(model, &opts) {
-            Ok(m) => return Ok(Box::new(m)),
+            Ok(mut m) => {
+                // Not for a draft model: it is small and reads along with the other one.
+                if cli.ane && path == cli.model
+                    && let Err(e) = m.use_ane()
+                {
+                    eprintln!("[ane] {e}; the GPU reads the prompts");
+                }
+                return Ok(Box::new(m));
+            }
             Err(e) if cli.backend == "metal" => return Err(format!("Metal: {e}")),
             Err(e) => eprintln!("[metal] {e}; using the CPU"),
         }
@@ -486,7 +498,11 @@ fn run_main() -> Result<(), String> {
         return Err(format!("`serve` does not support the {peek_arch} architecture yet; use `chat` or `run`"));
     }
 
-    let (cuda, kernels) = match pick_backend(&cli)? {
+    let backend = pick_backend(&cli)?;
+    if cli.ane && (cli.cpu_only || cli.backend == "cpu" || !cfg!(target_os = "macos")) {
+        eprintln!("[ane] --ane only works together with Metal; ignoring it");
+    }
+    let (cuda, kernels) = match backend {
         Backend::Cuda(cuda, kernels) => (cuda, kernels),
         Backend::Host => {
             if matches!(spec_mode, SpecMode::Mtp { .. } | SpecMode::DFlash2 { .. }) {
@@ -1311,7 +1327,8 @@ fn run_engine(
             let store = match &cli.prompt_cache {
                 Some(_) if model.kv_bytes(1) == 0 => return Err("--prompt-cache works with the Metal and CPU backends".into()),
                 Some(_) if draft_model.is_some() => return Err("--prompt-cache does not work with a draft model".into()),
-                Some(dir) => Some(kvfile::Store::open(dir.as_ref(), cli.model.as_ref())?),
+                // The Neural Engine rounds differently, so its keys and values stay apart.
+                Some(dir) => Some(kvfile::Store::open(&std::path::Path::new(dir).join(if cli.ane { "ane" } else { "" }), cli.model.as_ref())?),
                 None => None,
             };
             let settings = serve::Settings {

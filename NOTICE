@@ -48,3 +48,8 @@ llama.cpp and ggml
   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
   SOFTWARE.
+
+src/ane.rs
+  Copyright (c) 2026 Lucas Van De Weerd. MIT License, with the same text as above.
+  No code from others. Splitting the feed-forward layer into parts for the Neural Engine is an idea
+  from torch-ane (MIT). The Core ML file format was read from apple/coremltools (BSD-3-Clause).
