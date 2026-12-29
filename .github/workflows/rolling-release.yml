@@ -1,0 +1,113 @@
+name: Rolling release
+
+# Keeps one GitHub Release, tagged `latest`, in step with the newest commit on `main`:
+# the tag is moved to that commit and the assets are rebuilt and replaced on every push.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rolling-release
+  cancel-in-progress: true
+
+jobs:
+  kernels:
+    name: CUDA kernels
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nvidia-cuda-toolkit
+      - run: CUDA_PATH=/usr cargo build --release
+      - run: mkdir ptx && find target/release/build -name '*.ptx' -exec cp {} ptx/ \; && test "$(ls ptx | wc -l)" = 4
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ptx
+          path: ptx
+
+  build:
+    name: Build (${{ matrix.name }})
+    needs: kernels
+    strategy:
+      matrix:
+        include:
+          - { os: macos-latest, name: macos-arm64 }
+          - { os: ubuntu-22.04, name: linux-x86_64 }
+          - { os: windows-latest, name: windows-x86_64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: ptx
+          path: ptx
+      - run: BRUTAL_PTX_DIR="$PWD/ptx" cargo build --release
+      - name: Package
+        run: |
+          mkdir out
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a out/brutal-llm-${{ matrix.name }}.zip ./target/release/brutal-llm.exe README.md LICENSE NOTICE
+          else
+            tar czf out/brutal-llm-${{ matrix.name }}.tar.gz -C target/release brutal-llm -C "$PWD" README.md LICENSE NOTICE
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rolling-${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+
+  publish:
+    name: Update the rolling release
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: rolling-*
+          path: out
+          merge-multiple: true
+      - name: Move the latest tag and replace the assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          BRANCH: main
+          PRERELEASE: "true"
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          if [ -n "$(ls -A out)" ]; then (cd out && sha256sum -- * > SHA256SUMS.txt); fi
+          ls -l out
+          notes="Built automatically from the latest commit on \`$BRANCH\` ([\`${SHA::7}\`](https://github.com/$GH_REPO/commit/$SHA), $(date -u '+%Y-%m-%d %H:%M UTC')). This release is replaced on every push, so it can change at any time. These builds are not signed, so the first start needs an extra step."
+          # Point the tag at this commit (create it the first time).
+          if gh api "repos/$GH_REPO/git/ref/tags/latest" > /dev/null 2>&1; then
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/latest" -f sha="$SHA" -F force=true > /dev/null
+          else
+            gh api "repos/$GH_REPO/git/refs" -f ref=refs/tags/latest -f sha="$SHA" > /dev/null
+          fi
+          if [ "$PRERELEASE" = true ]; then flags=(--prerelease --latest=false); else flags=(--prerelease=false --latest); fi
+          if gh release view latest > /dev/null 2>&1; then
+            gh release edit latest --title "Rolling Release" --notes "$notes" "${flags[@]}"
+          else
+            gh release create latest --verify-tag --title "Rolling Release" --notes "$notes" "${flags[@]}"
+          fi
+          if [ -n "$(ls -A out)" ]; then gh release upload latest out/* --clobber; fi
+          # Then drop assets that this build no longer produces.
+          gh release view latest --json assets --jq '.assets[].name' | while IFS= read -r a; do
+            [ -e "out/$a" ] || gh release delete-asset latest "$a" --yes
+          done
